@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { Suspense, lazy, useState, useEffect, useRef, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Hash, Send, Paperclip, Edit3, Trash2, Reply, X, Users, Pin, CheckSquare, Video, Mic, PhoneOff, Radio, Sparkles, FileText, Bot, Crown, Shield, ShieldCheck, ShieldAlert, UserMinus, Ban, Unlock, AlertTriangle } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
@@ -11,11 +11,17 @@ import { getSocket } from '../../socket/socketManager';
 import { joinChannel, emitSendMessage, emitMessageEdited, emitMessageDeleted, emitTyping, emitStopTyping, emitMarkChannelRead, emitReactionAdded, emitReactionRemoved, emitMessagePinned, emitMessageUnpinned } from '../../socket/socketManager';
 import { useTypingIndicator, useAutoScroll } from '../../hooks/useSocket';
 import MessageReactions from '../MessageReactions/MessageReactions';
-import PinnedMessagesPanel from '../PinnedMessagesPanel/PinnedMessagesPanel';
-import AIAssistantPanel from '../AIAssistantPanel/AIAssistantPanel';
-import CreateTaskFromMessageModal, { type SourceMessage } from '../CreateTaskFromMessageModal/CreateTaskFromMessageModal';
-import { StartMeetingModal } from '../Meetings/StartMeetingModal';
-import { MeetingAIModal } from '../Meetings/MeetingAIModal';
+import type { SourceMessage } from '../CreateTaskFromMessageModal/CreateTaskFromMessageModal';
+
+const PinnedMessagesPanel = lazy(() => import('../PinnedMessagesPanel/PinnedMessagesPanel'));
+const AIAssistantPanel = lazy(() => import('../AIAssistantPanel/AIAssistantPanel'));
+const CreateTaskFromMessageModal = lazy(() => import('../CreateTaskFromMessageModal/CreateTaskFromMessageModal'));
+const StartMeetingModal = lazy(() =>
+  import('../Meetings/StartMeetingModal').then((m) => ({ default: m.StartMeetingModal }))
+);
+const MeetingAIModal = lazy(() =>
+  import('../Meetings/MeetingAIModal').then((m) => ({ default: m.MeetingAIModal }))
+);
 import { getActiveMeetingByChannel, endMeeting, Meeting } from '../../api/meetings';
 import { deleteChannel, type Channel } from '../../api/channels';
 import { applyReactionDelta } from '../../utils/reactions';
@@ -874,12 +880,14 @@ const ChatView: React.FC<ChatViewProps> = ({ channel, onDmSelect, onChannelDelet
 
       {/* Pinned Messages */}
       {showPinned && (
-        <PinnedMessagesPanel
-          title={`Pinned in #${channel.name}`}
-          pinned={pinnedList}
-          onSelect={jumpToMessage}
-          onClose={() => setShowPinned(false)}
-        />
+        <Suspense fallback={null}>
+          <PinnedMessagesPanel
+            title={`Pinned in #${channel.name}`}
+            pinned={pinnedList}
+            onSelect={jumpToMessage}
+            onClose={() => setShowPinned(false)}
+          />
+        </Suspense>
       )}
 
       {/* Right Sidebar for Members & Role Management */}
@@ -1148,36 +1156,46 @@ const ChatView: React.FC<ChatViewProps> = ({ channel, onDmSelect, onChannelDelet
       )}
 
       {/* AI Assistant */}
-      <AIAssistantPanel contextType="channel" contextId={channel.channel_id} />
+      <Suspense fallback={null}>
+        <AIAssistantPanel contextType="channel" contextId={channel.channel_id} />
+      </Suspense>
 
       {/* Create Task from Message Modal */}
       {createTaskMsg && (
-        <CreateTaskFromMessageModal
-          sourceMessage={createTaskMsg}
-          onClose={() => setCreateTaskMsg(null)}
-          onCreated={() => setCreateTaskMsg(null)}
-        />
+        <Suspense fallback={null}>
+          <CreateTaskFromMessageModal
+            sourceMessage={createTaskMsg}
+            onClose={() => setCreateTaskMsg(null)}
+            onCreated={() => setCreateTaskMsg(null)}
+          />
+        </Suspense>
       )}
 
       {/* Start Meeting Modal */}
-      <StartMeetingModal
-        isOpen={showStartMeeting}
-        onClose={() => setShowStartMeeting(false)}
-        workspaceId={channel.workspace_id || activeWorkspace?.workspace_id || 1}
-        channelId={channel.channel_id}
-        channelName={channel.name}
-      />
+      {showStartMeeting && (
+        <Suspense fallback={null}>
+          <StartMeetingModal
+            isOpen={showStartMeeting}
+            onClose={() => setShowStartMeeting(false)}
+            workspaceId={channel.workspace_id || activeWorkspace?.workspace_id || 1}
+            channelId={channel.channel_id}
+            channelName={channel.name}
+          />
+        </Suspense>
+      )}
 
       {/* Meeting AI Summary & Transcript Modal */}
       {selectedMeetingAI && (
-        <MeetingAIModal
-          isOpen={selectedMeetingAI.isOpen}
-          onClose={() => setSelectedMeetingAI(null)}
-          meetingCode={selectedMeetingAI.meetingCode}
-          meetingTitle={selectedMeetingAI.meetingTitle}
-          workspaceId={channel.workspace_id || activeWorkspace?.workspace_id || 1}
-          initialTab={selectedMeetingAI.initialTab}
-        />
+        <Suspense fallback={null}>
+          <MeetingAIModal
+            isOpen={selectedMeetingAI.isOpen}
+            onClose={() => setSelectedMeetingAI(null)}
+            meetingCode={selectedMeetingAI.meetingCode}
+            meetingTitle={selectedMeetingAI.meetingTitle}
+            workspaceId={channel.workspace_id || activeWorkspace?.workspace_id || 1}
+            initialTab={selectedMeetingAI.initialTab}
+          />
+        </Suspense>
       )}
     </div>
   );

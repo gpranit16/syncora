@@ -14,33 +14,38 @@ const globalSearch = async (req, res) => {
     const keyword = `%${searchText.trim()}%`;
     const connection = db.promise();
 
-    const [users] = await connection.query(
-      `SELECT user_id, name, email, avatar_url, is_online, last_seen
-       FROM users
-       WHERE name LIKE ? OR email LIKE ?`,
-      [keyword, keyword]
-    );
-
-    const [messages] = await connection.query(
-      `SELECT message_id, channel_id, sender_id, message_text, created_at
-       FROM messages
-       WHERE message_text LIKE ?`,
-      [keyword]
-    );
-
-    const [tasks] = await connection.query(
-      `SELECT task_id, workspace_id, assigned_to, created_by, title, description, status, priority, due_date, created_at
-       FROM tasks
-       WHERE title LIKE ? OR description LIKE ?`,
-      [keyword, keyword]
-    );
-
-    const [channels] = await connection.query(
-      `SELECT channel_id, workspace_id, name, description, created_at
-       FROM channels
-       WHERE name LIKE ?`,
-      [keyword]
-    );
+    const [[users], [messages], [tasks], [channels]] = await Promise.all([
+      connection.query(
+        `SELECT user_id, name, email, avatar_url, is_online, last_seen
+         FROM users
+         WHERE name LIKE ? OR email LIKE ?
+         LIMIT 25`,
+        [keyword, keyword]
+      ),
+      connection.query(
+        `SELECT message_id, channel_id, sender_id, message_text, created_at
+         FROM messages
+         WHERE is_deleted = FALSE AND message_text LIKE ?
+         ORDER BY created_at DESC
+         LIMIT 25`,
+        [keyword]
+      ),
+      connection.query(
+        `SELECT task_id, workspace_id, assigned_to, created_by, title, description, status, priority, due_date, created_at
+         FROM tasks
+         WHERE title LIKE ? OR description LIKE ?
+         ORDER BY created_at DESC
+         LIMIT 25`,
+        [keyword, keyword]
+      ),
+      connection.query(
+        `SELECT channel_id, workspace_id, name, description, created_at
+         FROM channels
+         WHERE name LIKE ?
+         LIMIT 25`,
+        [keyword]
+      ),
+    ]);
 
     return res.status(200).json({
       users,

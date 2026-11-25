@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { Suspense, lazy, useState, useEffect, useRef, useCallback } from 'react';
 import {
   Plus,
   X,
@@ -20,9 +20,10 @@ import { browserNotification } from '../utils/browserNotification';
 import Sidebar from '../components/Sidebar/Sidebar';
 import Header from '../components/Header/Header';
 import ChatView from '../components/ChatView/ChatView';
-import DmView from '../components/DmView/DmView';
-import TaskBoard from '../components/TaskBoard/TaskBoard';
 import './Dashboard.css';
+
+const DmView = lazy(() => import('../components/DmView/DmView'));
+const TaskBoard = lazy(() => import('../components/TaskBoard/TaskBoard'));
 
 interface ToastNotification {
   id: string;
@@ -679,8 +680,10 @@ const DashboardPage: React.FC = () => {
               </div>
             </div>
           )}
-          {activeView === 'dm' && <DmView initialTargetUser={dmTarget} />}
-          {activeView === 'tasks' && <TaskBoard />}
+          <Suspense fallback={<div style={{ padding: 24, color: 'var(--text-muted)' }}>Loading view...</div>}>
+            {activeView === 'dm' && <DmView initialTargetUser={dmTarget} />}
+            {activeView === 'tasks' && <TaskBoard />}
+          </Suspense>
         </div>
       </div>
 

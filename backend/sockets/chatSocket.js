@@ -15,27 +15,29 @@ const getDmRoomName = (firstId, secondId) => {
 };
 
 const getUnreadCountsForUser = async (userId) => {
-  const [channelUnreadResult] = await db.promise().query(
-    "SELECT COUNT(*) AS total FROM messages WHERE is_read = FALSE AND sender_id != ?",
-    [userId]
-  );
-
-  const [dmUnreadResult] = await db.promise().query(
-    "SELECT COUNT(*) AS total FROM direct_messages WHERE is_read = FALSE AND receiver_id = ?",
-    [userId]
-  );
-
-  const [notificationUnreadResult] = await db.promise().query(
-    "SELECT COUNT(*) AS total FROM notifications WHERE is_read = FALSE AND user_id = ?",
-    [userId]
-  );
-
-  const [perChannelUnreadRows] = await db
-    .promise()
-    .query(
+  const [
+    [channelUnreadResult],
+    [dmUnreadResult],
+    [notificationUnreadResult],
+    [perChannelUnreadRows],
+  ] = await Promise.all([
+    db.promise().query(
+      "SELECT COUNT(*) AS total FROM messages WHERE is_read = FALSE AND sender_id != ?",
+      [userId]
+    ),
+    db.promise().query(
+      "SELECT COUNT(*) AS total FROM direct_messages WHERE is_read = FALSE AND receiver_id = ?",
+      [userId]
+    ),
+    db.promise().query(
+      "SELECT COUNT(*) AS total FROM notifications WHERE is_read = FALSE AND user_id = ?",
+      [userId]
+    ),
+    db.promise().query(
       "SELECT channel_id, COUNT(*) AS total FROM messages WHERE is_read = FALSE AND sender_id != ? GROUP BY channel_id",
       [userId]
-    );
+    ),
+  ]);
 
   const channelUnread = channelUnreadResult[0].total;
   const dmUnread = dmUnreadResult[0].total;
@@ -72,13 +74,73 @@ const chatSocket = (io) => {
   const emitUnreadUpdatesForChannelRoom = async (roomName, senderId) => {
     try {
       const socketIds = await io.in(roomName).allSockets();
+      const targetUserIds = [
+        ...new Set(
+          Array.from(socketIds)
+            .map((sid) => onlineUsers.get(sid))
+            .filter((uid) => uid && Number(uid) !== Number(senderId))
+        ),
+      ];
 
-      for (const socketId of socketIds) {
-        const userId = onlineUsers.get(socketId);
+      if (targetUserIds.length === 0) return;
 
-        if (userId && userId !== senderId) {
-          await emitUnreadUpdateForUser(userId);
+      const placeholders = targetUserIds.map(() => "?").join(", ");
+
+      // Batched 4-query aggregation across ALL K room members (eliminates 4*K N+1 query storm)
+      const [
+        [msgBySenderRows],
+        [msgByChannelSenderRows],
+        [dmRows],
+        [notifRows],
+      ] = await Promise.all([
+        db.promise().query(
+          "SELECT sender_id, COUNT(*) AS total FROM messages WHERE is_read = FALSE GROUP BY sender_id"
+        ),
+        db.promise().query(
+          "SELECT channel_id, sender_id, COUNT(*) AS total FROM messages WHERE is_read = FALSE GROUP BY channel_id, sender_id"
+        ),
+        db.promise().query(
+          `SELECT receiver_id AS user_id, COUNT(*) AS total FROM direct_messages WHERE is_read = FALSE AND receiver_id IN (${placeholders}) GROUP BY receiver_id`,
+          targetUserIds
+        ),
+        db.promise().query(
+          `SELECT user_id, COUNT(*) AS total FROM notifications WHERE is_read = FALSE AND user_id IN (${placeholders}) GROUP BY user_id`,
+          targetUserIds
+        ),
+      ]);
+
+      let totalUnreadAllSenders = 0;
+      const unreadBySender = new Map();
+      for (const row of msgBySenderRows) {
+        const cnt = Number(row.total) || 0;
+        totalUnreadAllSenders += cnt;
+        unreadBySender.set(Number(row.sender_id), cnt);
+      }
+
+      const dmUnreadByUser = new Map(dmRows.map((r) => [Number(r.user_id), Number(r.total) || 0]));
+      const notifUnreadByUser = new Map(notifRows.map((r) => [Number(r.user_id), Number(r.total) || 0]));
+
+      for (const uid of targetUserIds) {
+        const numUid = Number(uid);
+        const channelUnread = Math.max(0, totalUnreadAllSenders - (unreadBySender.get(numUid) || 0));
+        const dmUnread = dmUnreadByUser.get(numUid) || 0;
+        const notificationsUnread = notifUnreadByUser.get(numUid) || 0;
+
+        const perChannelUnread = {};
+        for (const row of msgByChannelSenderRows) {
+          if (Number(row.sender_id) !== numUid) {
+            perChannelUnread[row.channel_id] = (perChannelUnread[row.channel_id] || 0) + (Number(row.total) || 0);
+          }
         }
+
+        io.to(`user_${uid}`).emit("unread_update", {
+          success: true,
+          channel_unread: channelUnread,
+          dm_unread: dmUnread,
+          notifications: notificationsUnread,
+          per_channel_unread: perChannelUnread,
+          total_unread: channelUnread + dmUnread + notificationsUnread,
+        });
       }
     } catch (error) {
       console.error("Unread channel update error:", error.message);

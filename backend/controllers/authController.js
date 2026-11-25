@@ -16,9 +16,15 @@ const registerUser = async (req, res) => {
     const cleanEmail = String(email).trim().toLowerCase();
     const cleanName = String(name).trim();
 
-    const [existingUsers] = await db
+    let [existingUsers] = await db
       .promise()
-      .query("SELECT user_id FROM users WHERE LOWER(TRIM(email)) = ?", [cleanEmail]);
+      .query("SELECT user_id FROM users WHERE email = ? LIMIT 1", [cleanEmail]);
+
+    if (existingUsers.length === 0) {
+      [existingUsers] = await db
+        .promise()
+        .query("SELECT user_id FROM users WHERE LOWER(TRIM(email)) = ? LIMIT 1", [cleanEmail]);
+    }
 
     if (existingUsers.length > 0) {
       return res.status(409).json({
@@ -69,9 +75,15 @@ const loginUser = async (req, res) => {
 
     const cleanEmail = String(email).trim().toLowerCase();
 
-    const [users] = await db
+    let [users] = await db
       .promise()
-      .query("SELECT * FROM users WHERE LOWER(TRIM(email)) = ?", [cleanEmail]);
+      .query("SELECT * FROM users WHERE email = ? LIMIT 1", [cleanEmail]);
+
+    if (users.length === 0) {
+      [users] = await db
+        .promise()
+        .query("SELECT * FROM users WHERE LOWER(TRIM(email)) = ? LIMIT 1", [cleanEmail]);
+    }
 
     if (users.length === 0) {
       return res.status(401).json({
