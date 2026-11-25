@@ -2,6 +2,9 @@ const db = require('../config/db');
 const { analyzeMeetingTranscript, sanitizeMeetingSummary } = require('../services/meetingAIService');
 const { syncTaskToCalendar } = require('../services/googleCalendarService');
 
+// In-flight deduplication map: key `${meetingCode}:${lang}` -> Promise<summaryObject>
+const inFlightSummaries = new Map();
+
 /**
  * Helper to fetch meeting and verify caller's workspace membership.
  */
@@ -278,74 +281,109 @@ const generateSummary = async (req, res) => {
       }
     }
 
-    // 2. Fetch transcript
-    const [transcriptRows] = await db.promise().query(
-      'SELECT * FROM meeting_transcripts WHERE meeting_code = ?',
-      [meeting.meeting_code]
-    );
+    // 2. Fetch transcript and participants in parallel, deduplicating in-flight AI generation
+    const inflightKey = `${meeting.meeting_code}:${normalizedLang}`;
+    let summaryPromise = !force_regenerate ? inFlightSummaries.get(inflightKey) : null;
 
-    let transcriptText = '';
-    if (transcriptRows.length > 0) {
-      transcriptText = transcriptRows[0].transcript_text || '';
-    } else if (req.body.transcript_text) {
-      transcriptText = req.body.transcript_text;
+    if (!summaryPromise) {
+      summaryPromise = (async () => {
+        const [[transcriptRows], [participants]] = await Promise.all([
+          db.promise().query('SELECT * FROM meeting_transcripts WHERE meeting_code = ?', [meeting.meeting_code]),
+          db.promise().query(
+            `SELECT u.name FROM meeting_participants mp
+             INNER JOIN users u ON mp.user_id = u.user_id
+             WHERE mp.meeting_id = ?`,
+            [meeting.meeting_id]
+          )
+        ]);
+
+        let transcriptText = '';
+        if (transcriptRows.length > 0) {
+          transcriptText = transcriptRows[0].transcript_text || '';
+        } else if (req.body.transcript_text) {
+          transcriptText = req.body.transcript_text;
+        }
+
+        const participantNames = participants.map(p => p.name).filter(Boolean);
+
+        // Run AI analysis
+        const aiResult = await analyzeMeetingTranscript(transcriptText, normalizedLang, participantNames);
+
+        // Never poison DB cache with heuristic fallback results
+        if (aiResult.isFallback) {
+          return {
+            summary_id: null,
+            meeting_id: meeting.meeting_id,
+            meeting_code: meeting.meeting_code,
+            workspace_id: meeting.workspace_id,
+            channel_id: meeting.channel_id,
+            language: normalizedLang,
+            summary_text: aiResult.summary,
+            decisions: aiResult.decisions,
+            action_items: aiResult.action_items,
+            blockers: aiResult.blockers,
+            deadlines: aiResult.deadlines,
+            created_at: new Date().toISOString(),
+            isFallback: true
+          };
+        }
+
+        // Clean previous summaries for this meeting & language to prevent stale cache
+        await db.promise().query(
+          'DELETE FROM meeting_summaries WHERE meeting_id = ? AND language = ?',
+          [meeting.meeting_id, normalizedLang]
+        ).catch(() => {});
+
+        // Persist summary in DB
+        const [insertRes] = await db.promise().query(
+          `INSERT INTO meeting_summaries (
+            meeting_id, meeting_code, workspace_id, channel_id, language,
+            summary_text, decisions, action_items, blockers, deadlines
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            meeting.meeting_id,
+            meeting.meeting_code,
+            meeting.workspace_id,
+            meeting.channel_id,
+            normalizedLang,
+            aiResult.summary,
+            JSON.stringify(aiResult.decisions),
+            JSON.stringify(aiResult.action_items),
+            JSON.stringify(aiResult.blockers),
+            JSON.stringify(aiResult.deadlines)
+          ]
+        );
+
+        return {
+          summary_id: insertRes.insertId,
+          meeting_id: meeting.meeting_id,
+          meeting_code: meeting.meeting_code,
+          workspace_id: meeting.workspace_id,
+          channel_id: meeting.channel_id,
+          language: normalizedLang,
+          summary_text: aiResult.summary,
+          decisions: aiResult.decisions,
+          action_items: aiResult.action_items,
+          blockers: aiResult.blockers,
+          deadlines: aiResult.deadlines,
+          created_at: new Date().toISOString()
+        };
+      })();
+
+      inFlightSummaries.set(inflightKey, summaryPromise);
+      summaryPromise.finally(() => {
+        if (inFlightSummaries.get(inflightKey) === summaryPromise) {
+          inFlightSummaries.delete(inflightKey);
+        }
+      });
     }
 
-    // 3. Fetch participants for context
-    const [participants] = await db.promise().query(
-      `SELECT u.name FROM meeting_participants mp
-       INNER JOIN users u ON mp.user_id = u.user_id
-       WHERE mp.meeting_id = ?`,
-      [meeting.meeting_id]
-    );
-    const participantNames = participants.map(p => p.name).filter(Boolean);
-
-    // 4. Run AI analysis
-    const aiResult = await analyzeMeetingTranscript(transcriptText, normalizedLang, participantNames);
-
-    // 5. Clean previous summaries for this meeting & language to prevent stale cache
-    await db.promise().query(
-      'DELETE FROM meeting_summaries WHERE meeting_id = ? AND language = ?',
-      [meeting.meeting_id, normalizedLang]
-    ).catch(() => {});
-
-    // 6. Persist summary in DB
-    const [insertRes] = await db.promise().query(
-      `INSERT INTO meeting_summaries (
-        meeting_id, meeting_code, workspace_id, channel_id, language,
-        summary_text, decisions, action_items, blockers, deadlines
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        meeting.meeting_id,
-        meeting.meeting_code,
-        meeting.workspace_id,
-        meeting.channel_id,
-        normalizedLang,
-        aiResult.summary,
-        JSON.stringify(aiResult.decisions),
-        JSON.stringify(aiResult.action_items),
-        JSON.stringify(aiResult.blockers),
-        JSON.stringify(aiResult.deadlines)
-      ]
-    );
+    const generatedSummary = await summaryPromise;
 
     return res.status(200).json({
       success: true,
       cached: false,
-      summary: {
-        summary_id: insertRes.insertId,
-        meeting_id: meeting.meeting_id,
-        meeting_code: meeting.meeting_code,
-        workspace_id: meeting.workspace_id,
-        channel_id: meeting.channel_id,
-        language: normalizedLang,
-        summary_text: aiResult.summary,
-        decisions: aiResult.decisions,
-        action_items: aiResult.action_items,
-        blockers: aiResult.blockers,
-        deadlines: aiResult.deadlines,
-        created_at: new Date().toISOString()
-      }
+      summary: generatedSummary
     });
   } catch (err) {
     console.error('Error generating meeting summary:', err);
@@ -557,6 +595,70 @@ const createTaskFromActionItem = async (req, res) => {
   }
 };
 
+/**
+ * Background pre-warmer: generates and caches the English summary right after a meeting ends
+ * so opening the AI Summary modal in the frontend is instantaneous.
+ */
+const prewarmMeetingSummary = async (meetingCode, language = 'en') => {
+  if (!meetingCode) return;
+  const normalizedLang = ['en', 'hi', 'same'].includes(language) ? language : 'en';
+  const inflightKey = `${meetingCode}:${normalizedLang}`;
+  if (inFlightSummaries.has(inflightKey)) return;
+
+  try {
+    const [meetings] = await db.promise().query(
+      'SELECT * FROM meetings WHERE meeting_code = ?',
+      [meetingCode]
+    );
+    if (meetings.length === 0) return;
+    const meeting = meetings[0];
+
+    const [existing] = await db.promise().query(
+      'SELECT summary_id FROM meeting_summaries WHERE meeting_code = ? AND language = ? LIMIT 1',
+      [meetingCode, normalizedLang]
+    );
+    if (existing.length > 0) return;
+
+    const [[transcriptRows], [participants]] = await Promise.all([
+      db.promise().query('SELECT transcript_text FROM meeting_transcripts WHERE meeting_code = ?', [meetingCode]),
+      db.promise().query(
+        `SELECT u.name FROM meeting_participants mp
+         INNER JOIN users u ON mp.user_id = u.user_id
+         WHERE mp.meeting_id = ?`,
+        [meeting.meeting_id]
+      )
+    ]);
+
+    const transcriptText = transcriptRows[0]?.transcript_text || '';
+    if (!transcriptText.trim()) return;
+
+    const participantNames = participants.map(p => p.name).filter(Boolean);
+    const aiResult = await analyzeMeetingTranscript(transcriptText, normalizedLang, participantNames);
+    if (aiResult.isFallback) return;
+
+    await db.promise().query(
+      `INSERT INTO meeting_summaries (
+        meeting_id, meeting_code, workspace_id, channel_id, language,
+        summary_text, decisions, action_items, blockers, deadlines
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        meeting.meeting_id,
+        meeting.meeting_code,
+        meeting.workspace_id,
+        meeting.channel_id,
+        normalizedLang,
+        aiResult.summary,
+        JSON.stringify(aiResult.decisions),
+        JSON.stringify(aiResult.action_items),
+        JSON.stringify(aiResult.blockers),
+        JSON.stringify(aiResult.deadlines)
+      ]
+    );
+  } catch (err) {
+    console.warn('[Meeting AI] Prewarm skipped:', err.message);
+  }
+};
+
 module.exports = {
   saveTranscript,
   getTranscript,
@@ -564,5 +666,6 @@ module.exports = {
   getSummary,
   createTaskFromActionItem,
   getAuthorizedMeeting,
-  parseDeadlineDate
+  parseDeadlineDate,
+  prewarmMeetingSummary
 };

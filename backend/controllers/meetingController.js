@@ -1,6 +1,7 @@
 const crypto = require("crypto");
 const db = require("../config/db");
 const { activeMeetingRooms, saveRoomTranscript } = require("../sockets/meetingSocket");
+const { prewarmMeetingSummary } = require("./meetingAIController");
 const { recordMeetingEndHistory } = require("../services/meetingHistoryService");
 const { syncMeetingToCalendar } = require("../services/googleCalendarService");
 
@@ -471,13 +472,17 @@ const endMeeting = async (req, res) => {
       console.error("meeting_channel_ended socket broadcast err:", socketErr.message);
     }
 
-    // Auto-save transcript buffer if room exists
+    // Auto-save transcript buffer if room exists, then pre-warm AI summary in background
     if (activeMeetingRooms && activeMeetingRooms.has(meeting.meeting_code)) {
       const activeRoom = activeMeetingRooms.get(meeting.meeting_code);
-      saveRoomTranscript(activeRoom, meeting.meeting_code).catch(err =>
-        console.error("saveRoomTranscript controller endMeeting error:", err.message)
-      );
+      saveRoomTranscript(activeRoom, meeting.meeting_code)
+        .then(() => prewarmMeetingSummary(meeting.meeting_code, "en"))
+        .catch(err =>
+          console.error("saveRoomTranscript controller endMeeting error:", err.message)
+        );
       activeMeetingRooms.delete(meeting.meeting_code);
+    } else {
+      prewarmMeetingSummary(meeting.meeting_code, "en").catch(() => {});
     }
 
     return res.status(200).json({ success: true, message: "Meeting ended successfully" });

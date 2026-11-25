@@ -19,7 +19,6 @@ import {
 } from 'lucide-react';
 import {
   getMeetingTranscript,
-  getMeetingSummary,
   generateMeetingSummary,
   convertActionItemToTask,
   MeetingTranscript,
@@ -83,16 +82,15 @@ export const MeetingAIModal: React.FC<MeetingAIModalProps> = ({
     if (isOpen) {
       setActiveTab(initialTab);
       loadTranscript();
-      loadSummary(selectedLanguage);
       loadWorkspaceMembers();
     }
   }, [isOpen, meetingCode]);
 
   useEffect(() => {
-    if (isOpen) {
-      loadSummary(selectedLanguage);
+    if (isOpen && meetingCode) {
+      loadSummary(selectedLanguage, false);
     }
-  }, [selectedLanguage]);
+  }, [isOpen, meetingCode, selectedLanguage]);
 
   const loadWorkspaceMembers = async () => {
     if (!workspaceId) return;
@@ -131,19 +129,10 @@ export const MeetingAIModal: React.FC<MeetingAIModalProps> = ({
     setLoadingSummary(true);
     setSummaryError(null);
     try {
-      if (!forceRegenerate) {
-        const existing = await getMeetingSummary(meetingCode, lang);
-        if (existing && existing.summary_text && !existing.summary_text.includes('could not be structured')) {
-          setSummary(existing);
-          setLoadingSummary(false);
-          return;
-        }
-      }
-
-      // If no valid cached summary or force regenerate, generate via AI
+      // Single round-trip: returns cached summary immediately if available, or generates via AI
       const result = await generateMeetingSummary(meetingCode, {
         language: lang,
-        force_regenerate: true,
+        force_regenerate: forceRegenerate,
       });
       setSummary(result.summary);
     } catch (err: any) {

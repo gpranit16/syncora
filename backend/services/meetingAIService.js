@@ -1,38 +1,65 @@
 const { stripThinking } = require('../controllers/aiController');
 
-const getApiKey = () => {
-  const raw = process.env.OPENROUTER_API_KEY || process.env.NVIDIA_API_KEY || '';
-  return raw.trim().replace(/^["']|["']$/g, '').replace(/[\r\n\t]/g, '');
-};
-
-const getNvidiaApiUrl = () => {
-  if (process.env.NVIDIA_API_URL) return process.env.NVIDIA_API_URL;
-  const key = getApiKey();
-  if (key.startsWith('sk-or-') || process.env.OPENROUTER_API_KEY) {
-    return 'https://openrouter.ai/api/v1';
+const getProviderConfig = () => {
+  const groqKey = (process.env.GROQ_API_KEY || '').trim().replace(/^["']|["']$/g, '').replace(/[\r\n\t]/g, '');
+  if (groqKey) {
+    return {
+      provider: 'groq',
+      apiKey: groqKey,
+      apiUrl: 'https://api.groq.com/openai/v1',
+      models: [
+        process.env.GROQ_MODEL || 'llama-3.3-70b-versatile',
+        'llama-3.1-8b-instant',
+      ].filter(Boolean),
+    };
   }
-  return 'https://integrate.api.nvidia.com/v1';
-};
 
-const getCandidateModels = () => {
-  const key = getApiKey();
-  const isOR = key.startsWith('sk-or-') || Boolean(process.env.OPENROUTER_API_KEY);
+  const geminiKey = (process.env.GEMINI_API_KEY || '').trim().replace(/^["']|["']$/g, '').replace(/[\r\n\t]/g, '');
+  if (geminiKey) {
+    return {
+      provider: 'gemini',
+      apiKey: geminiKey,
+      apiUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+      models: [
+        process.env.GEMINI_MODEL || 'gemini-2.5-flash',
+        'gemini-2.0-flash',
+      ].filter(Boolean),
+    };
+  }
+
+  const raw = process.env.OPENROUTER_API_KEY || process.env.NVIDIA_API_KEY || '';
+  const apiKey = raw.trim().replace(/^["']|["']$/g, '').replace(/[\r\n\t]/g, '');
+  const isOR = apiKey.startsWith('sk-or-') || Boolean(process.env.OPENROUTER_API_KEY);
+  const apiUrl = process.env.NVIDIA_API_URL || (isOR ? 'https://openrouter.ai/api/v1' : 'https://integrate.api.nvidia.com/v1');
+
   if (isOR) {
+    const envModel = process.env.OPENROUTER_MODEL || process.env.NVIDIA_MODEL;
+    // Avoid using ultra-tiny 2.6b model as sole primary if better models are available
+    const preferredEnvModel = envModel && envModel !== 'liquid/lfm-2.5-2.6b:free' ? envModel : null;
     const list = [
-      process.env.NVIDIA_MODEL || process.env.OPENROUTER_MODEL,
+      preferredEnvModel,
       'meta-llama/llama-3.3-70b-instruct:free',
       'mistralai/mistral-small-24b-instruct-2501:free',
-      'google/gemini-2.0-flash-exp:free',
-      'liquid/lfm-2.5-2.6b:free',
-      'nvidia/nemotron-3.5-lightning:free'
+      'google/gemma-3-27b-it:free',
+      'openrouter/free',
     ].filter(Boolean);
-    return [...new Set(list)];
+    return { provider: 'openrouter', apiKey, apiUrl, models: [...new Set(list)] };
   }
-  return [
-    process.env.NVIDIA_MODEL || 'nvidia/nemotron-3.5-lightning-30b-a3b',
-    'meta/llama-3.3-70b-instruct'
-  ];
+
+  return {
+    provider: 'nvidia',
+    apiKey,
+    apiUrl,
+    models: [
+      process.env.NVIDIA_MODEL || 'nvidia/nemotron-3.5-lightning-30b-a3b',
+      'meta/llama-3.3-70b-instruct',
+    ],
+  };
 };
+
+const getApiKey = () => getProviderConfig().apiKey;
+const getNvidiaApiUrl = () => getProviderConfig().apiUrl;
+const getCandidateModels = () => getProviderConfig().models;
 
 /**
  * Checks if a transcript is essentially trivial (e.g. only greetings, single words, audio check).
@@ -274,7 +301,8 @@ const generateHeuristicSummary = (transcriptText, targetLanguage = 'en') => {
     decisions: [],
     action_items: [],
     blockers: [],
-    deadlines: []
+    deadlines: [],
+    isFallback: true
   };
 };
 
@@ -386,10 +414,10 @@ const analyzeMeetingTranscript = async (transcriptText, targetLanguage = 'en', p
     };
   }
 
-  const apiKey = getApiKey();
+  const { apiKey, apiUrl, models: candidateModels } = getProviderConfig();
 
   if (!apiKey) {
-    console.warn('[Meeting AI] NVIDIA/OpenRouter API key not configured, using heuristic summary.');
+    console.warn('[Meeting AI] AI API key not configured, using heuristic summary.');
     return generateHeuristicSummary(transcriptText, targetLanguage);
   }
 
@@ -403,6 +431,12 @@ const analyzeMeetingTranscript = async (transcriptText, targetLanguage = 'en', p
   const participantList = Array.isArray(participants) && participants.length > 0
     ? `Known meeting participants: ${participants.join(', ')}.`
     : '';
+
+  // Smart truncation for very long transcripts to keep latency low
+  let boundedTranscript = transcriptText.trim();
+  if (boundedTranscript.length > 18000) {
+    boundedTranscript = `${boundedTranscript.slice(0, 3000)}\n\n[...middle portion omitted for speed...]\n\n${boundedTranscript.slice(-15000)}`;
+  }
 
   const systemPrompt = `You are Syncora Meeting Intelligence, a strict JSON-only AI engine that extracts summaries, decisions, action items, blockers, and deadlines from meeting transcripts.
 
@@ -435,19 +469,30 @@ Rules:
 5. ${participantList}`;
 
   const userPrompt = `Meeting Transcript:
-${transcriptText}
+${boundedTranscript}
 
 Generate JSON analysis:`;
 
-  const candidateModels = getCandidateModels();
-  let lastError = null;
+  const callModel = async (model, useJsonFormat = true) => {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 8000);
 
-  for (const model of candidateModels) {
     try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 12000);
+      const payload = {
+        model,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt }
+        ],
+        max_tokens: 900,
+        temperature: 0.1,
+        stream: false
+      };
+      if (useJsonFormat) {
+        payload.response_format = { type: 'json_object' };
+      }
 
-      const response = await fetch(`${getNvidiaApiUrl()}/chat/completions`, {
+      const response = await fetch(`${apiUrl}/chat/completions`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -455,16 +500,7 @@ Generate JSON analysis:`;
           'HTTP-Referer': 'https://syncora.app',
           'X-Title': 'Syncora'
         },
-        body: JSON.stringify({
-          model,
-          messages: [
-            { role: 'system', content: systemPrompt },
-            { role: 'user', content: userPrompt }
-          ],
-          max_tokens: 1500,
-          temperature: 0.1,
-          stream: false
-        }),
+        body: JSON.stringify(payload),
         signal: controller.signal
       });
 
@@ -472,27 +508,49 @@ Generate JSON analysis:`;
 
       if (!response.ok) {
         const errorText = await response.text();
-        console.warn(`[Meeting AI] Model ${model} returned status ${response.status}:`, errorText.slice(0, 120));
-        lastError = new Error(`Model ${model} returned ${response.status}`);
-        continue;
+        // If provider rejects response_format, retry once without it
+        if (useJsonFormat && response.status === 400 && /response_format|json_object/i.test(errorText)) {
+          return callModel(model, false);
+        }
+        throw new Error(`Model ${model} returned ${response.status}: ${errorText.slice(0, 120)}`);
       }
 
       const data = await response.json();
       const rawAnswer = data.choices?.[0]?.message?.content || '';
-
-      if (rawAnswer) {
-        const parsed = parseAndRepairJSON(rawAnswer);
-        if (parsed) {
-          return sanitizeMeetingSummary(parsed, targetLanguage, transcriptText);
-        }
+      if (!rawAnswer) {
+        throw new Error(`Model ${model} returned empty content`);
       }
-    } catch (err) {
-      console.warn(`[Meeting AI] Model ${model} failed/timed out:`, err.message);
-      lastError = err;
+
+      const parsed = parseAndRepairJSON(rawAnswer);
+      if (!parsed) {
+        throw new Error(`Model ${model} returned unparseable output`);
+      }
+
+      return sanitizeMeetingSummary(parsed, targetLanguage, transcriptText);
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  };
+
+  // Race top 3 models in parallel for lowest latency; fall back to remaining if all fail
+  const primaryBatch = candidateModels.slice(0, 3);
+  const secondaryBatch = candidateModels.slice(3);
+
+  try {
+    return await Promise.any(primaryBatch.map((model) => callModel(model, true)));
+  } catch (primaryErr) {
+    console.warn('[Meeting AI] Primary model batch failed:', primaryErr?.errors?.map(e => e.message).join(' | ') || primaryErr.message);
+  }
+
+  if (secondaryBatch.length > 0) {
+    try {
+      return await Promise.any(secondaryBatch.map((model) => callModel(model, true)));
+    } catch (secondaryErr) {
+      console.warn('[Meeting AI] Secondary model batch failed:', secondaryErr?.errors?.map(e => e.message).join(' | ') || secondaryErr.message);
     }
   }
 
-  console.warn('[Meeting AI] All AI models exhausted or failed, falling back to extractive summary:', lastError?.message);
+  console.warn('[Meeting AI] All AI models exhausted or failed, falling back to extractive summary.');
   return generateHeuristicSummary(transcriptText, targetLanguage);
 };
 

@@ -29,7 +29,7 @@ export interface MeetingActionItem {
 }
 
 export interface MeetingSummary {
-  summary_id?: number;
+  summary_id?: number | null;
   meeting_id: number;
   meeting_code: string;
   workspace_id: number;
@@ -42,7 +42,11 @@ export interface MeetingSummary {
   deadlines: string[];
   created_at?: string;
   updated_at?: string;
+  isFallback?: boolean;
 }
+
+// Client-side session cache for instant re-opening & language switching
+const summaryMemoryCache = new Map<string, MeetingSummary>();
 
 export interface ConvertActionItemPayload {
   title: string;
@@ -91,7 +95,7 @@ export const getMeetingSummary = async (
 };
 
 /**
- * Generate (or force regenerate) AI meeting summary via Nemotron
+ * Generate (or return cached) AI meeting summary in a single round-trip
  */
 export const generateMeetingSummary = async (
   meetingCode: string,
@@ -101,9 +105,23 @@ export const generateMeetingSummary = async (
     transcript_text?: string;
   }
 ): Promise<{ summary: MeetingSummary; cached: boolean }> => {
-  const res = await client.post(`/meetings/${meetingCode}/summary`, payload || { language: 'en' });
+  const lang = payload?.language || 'en';
+  const cacheKey = `${meetingCode}:${lang}`;
+
+  if (!payload?.force_regenerate && summaryMemoryCache.has(cacheKey)) {
+    return {
+      summary: summaryMemoryCache.get(cacheKey)!,
+      cached: true,
+    };
+  }
+
+  const res = await client.post(`/meetings/${meetingCode}/summary`, payload || { language: lang });
+  const summary: MeetingSummary = res.data.summary;
+  if (summary && !summary.isFallback && summary.summary_text && !summary.summary_text.includes('could not be structured')) {
+    summaryMemoryCache.set(cacheKey, summary);
+  }
   return {
-    summary: res.data.summary,
+    summary,
     cached: !!res.data.cached,
   };
 };
