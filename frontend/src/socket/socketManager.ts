@@ -8,6 +8,10 @@ export const getSocket = (): Socket => {
     socket = io(API_BASE, {
       autoConnect: false,
       transports: ['websocket', 'polling'],
+      reconnection: true,
+      reconnectionAttempts: Infinity,
+      reconnectionDelay: 500,
+      reconnectionDelayMax: 3000,
     });
   }
   return socket;

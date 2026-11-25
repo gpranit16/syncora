@@ -27,13 +27,13 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   }, []);
 
   useEffect(() => {
-    if (user && token) {
+    if (user?.user_id && token) {
       connectSocket(user.user_id);
     }
     return () => {
       disconnectSocket();
     };
-  }, [user, token]);
+  }, [user?.user_id, token]);
 
   const login = useCallback((userData: AuthUser, authToken: string) => {
     localStorage.setItem('user', JSON.stringify(userData));

@@ -5,6 +5,7 @@ const { stopDeepgramSession } = require("../services/deepgramService");
 
 const onlineUsers = new Map();
 const activeCalls = new Map();
+const pendingCallDisconnectTimers = new Map();
 
 const getDmRoomName = (firstId, secondId) => {
   const firstUserId = Math.min(Number(firstId), Number(secondId));
@@ -117,7 +118,26 @@ const chatSocket = (io) => {
 
     // Online users
     socket.on("user_online", async (userId) => {
+      const numericUserId = Number(userId);
       onlineUsers.set(socket.id, userId);
+
+      // Cancel any pending call-disconnect grace timer if the user reconnected in time
+      if (pendingCallDisconnectTimers.has(numericUserId)) {
+        clearTimeout(pendingCallDisconnectTimers.get(numericUserId));
+        pendingCallDisconnectTimers.delete(numericUserId);
+        console.log(`[Call] User ${numericUserId} reconnected within grace window; preserving active call.`);
+      }
+
+      // Re-bind active call socket ID & room if user reconnected mid-call
+      for (const [callId, call] of activeCalls.entries()) {
+        if (call.callerId === numericUserId) {
+          call.callerSocketId = socket.id;
+          socket.join(`call_${callId}`);
+        } else if (call.receiverId === numericUserId) {
+          call.receiverSocketId = socket.id;
+          socket.join(`call_${callId}`);
+        }
+      }
 
       await db.promise().query("UPDATE users SET is_online = TRUE WHERE user_id = ?", [userId]);
 
@@ -568,48 +588,97 @@ const chatSocket = (io) => {
       stopDeepgramSession(socket.id).catch(() => {});
 
       const userId = onlineUsers.get(socket.id);
+      onlineUsers.delete(socket.id);
+      io.emit("online_users", Array.from(onlineUsers.values()));
 
       // Clean up any ongoing or ringing calls for this user
       if (userId) {
-        for (const [callId, call] of activeCalls.entries()) {
-          if (call.callerId === Number(userId) || call.receiverId === Number(userId)) {
-            const otherId = call.callerId === Number(userId) ? call.receiverId : call.callerId;
-            io.to(`user_${otherId}`).emit("call_ended", {
-              call_id: callId,
-              reason: "disconnected"
-            });
-            activeCalls.delete(callId);
-            console.log(`Call ended due to disconnect [${callId}]: user ${userId}`);
+        const numericUserId = Number(userId);
+        // Check if this user still has another active socket open (e.g., refreshed tab or reconnected)
+        const hasOtherSocket = Array.from(onlineUsers.values()).some(
+          (id) => Number(id) === numericUserId
+        );
 
-            let status = "completed";
-            let duration = 0;
+        if (!hasOtherSocket) {
+          for (const [callId, call] of activeCalls.entries()) {
+            if (call.callerId === numericUserId || call.receiverId === numericUserId) {
+              const finalizeCallDisconnect = async () => {
+                pendingCallDisconnectTimers.delete(numericUserId);
+                const latestCall = activeCalls.get(callId);
+                if (!latestCall) return;
 
-            if (call.status === "connected" && call.startedAt) {
-              duration = Math.max(0, Math.floor((Date.now() - call.startedAt) / 1000));
-              status = "completed";
-            } else {
-              status = "failed";
+                // Re-verify user didn't reconnect on a new socket
+                const reconnected = Array.from(onlineUsers.values()).some(
+                  (id) => Number(id) === numericUserId
+                );
+                if (reconnected) return;
+
+                const otherId = latestCall.callerId === numericUserId ? latestCall.receiverId : latestCall.callerId;
+                io.to(`user_${otherId}`).emit("call_ended", {
+                  call_id: callId,
+                  reason: "disconnected"
+                });
+                activeCalls.delete(callId);
+                console.log(`Call ended due to disconnect [${callId}]: user ${userId}`);
+
+                let status = "completed";
+                let duration = 0;
+
+                if (latestCall.status === "connected" && latestCall.startedAt) {
+                  duration = Math.max(0, Math.floor((Date.now() - latestCall.startedAt) / 1000));
+                  status = "completed";
+                } else {
+                  status = "failed";
+                }
+
+                await recordCallHistory({
+                  callId: latestCall.callId,
+                  callerId: latestCall.callerId,
+                  receiverId: latestCall.receiverId,
+                  callType: latestCall.callType,
+                  callStatus: status,
+                  duration,
+                  io
+                });
+              };
+
+              const otherId = call.callerId === numericUserId ? call.receiverId : call.callerId;
+              const otherHasSocket = Array.from(onlineUsers.values()).some(
+                (id) => Number(id) === Number(otherId)
+              );
+
+              if (call.status === "connected" && otherHasSocket) {
+                // Grace period for active connected calls when the peer is still connected,
+                // so brief Wi-Fi / WebSocket blips don't cut the call.
+                if (pendingCallDisconnectTimers.has(numericUserId)) {
+                  clearTimeout(pendingCallDisconnectTimers.get(numericUserId));
+                }
+                const timer = setTimeout(() => {
+                  finalizeCallDisconnect().catch((err) =>
+                    console.error("finalizeCallDisconnect error:", err.message)
+                  );
+                }, 4000);
+                if (typeof timer.unref === "function") timer.unref();
+                pendingCallDisconnectTimers.set(numericUserId, timer);
+              } else {
+                // Ringing calls OR cases where both peers are now disconnected clean up immediately
+                if (pendingCallDisconnectTimers.has(Number(otherId))) {
+                  clearTimeout(pendingCallDisconnectTimers.get(Number(otherId)));
+                  pendingCallDisconnectTimers.delete(Number(otherId));
+                }
+                await finalizeCallDisconnect();
+              }
             }
-
-            await recordCallHistory({
-              callId: call.callId,
-              callerId: call.callerId,
-              receiverId: call.receiverId,
-              callType: call.callType,
-              callStatus: status,
-              duration,
-              io
-            });
           }
         }
       }
 
-      onlineUsers.delete(socket.id);
-      io.emit("online_users", Array.from(onlineUsers.values()));
-
       if (userId) {
-        await db.promise().query("UPDATE users SET is_online = FALSE, last_seen = NOW() WHERE user_id = ?", [userId]);
-        console.log(`User ${userId} went offline`);
+        const stillOnline = Array.from(onlineUsers.values()).some((id) => Number(id) === Number(userId));
+        if (!stillOnline) {
+          await db.promise().query("UPDATE users SET is_online = FALSE, last_seen = NOW() WHERE user_id = ?", [userId]);
+          console.log(`User ${userId} went offline`);
+        }
       }
 
       console.log("User disconnected:", socket.id);

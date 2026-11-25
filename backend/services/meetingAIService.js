@@ -1,61 +1,4 @@
-const { stripThinking } = require('../controllers/aiController');
-
-const getProviderConfig = () => {
-  const groqKey = (process.env.GROQ_API_KEY || '').trim().replace(/^["']|["']$/g, '').replace(/[\r\n\t]/g, '');
-  if (groqKey) {
-    return {
-      provider: 'groq',
-      apiKey: groqKey,
-      apiUrl: 'https://api.groq.com/openai/v1',
-      models: [
-        process.env.GROQ_MODEL || 'llama-3.3-70b-versatile',
-        'llama-3.1-8b-instant',
-      ].filter(Boolean),
-    };
-  }
-
-  const geminiKey = (process.env.GEMINI_API_KEY || '').trim().replace(/^["']|["']$/g, '').replace(/[\r\n\t]/g, '');
-  if (geminiKey) {
-    return {
-      provider: 'gemini',
-      apiKey: geminiKey,
-      apiUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
-      models: [
-        process.env.GEMINI_MODEL || 'gemini-2.5-flash',
-        'gemini-2.0-flash',
-      ].filter(Boolean),
-    };
-  }
-
-  const raw = process.env.OPENROUTER_API_KEY || process.env.NVIDIA_API_KEY || '';
-  const apiKey = raw.trim().replace(/^["']|["']$/g, '').replace(/[\r\n\t]/g, '');
-  const isOR = apiKey.startsWith('sk-or-') || Boolean(process.env.OPENROUTER_API_KEY);
-  const apiUrl = process.env.NVIDIA_API_URL || (isOR ? 'https://openrouter.ai/api/v1' : 'https://integrate.api.nvidia.com/v1');
-
-  if (isOR) {
-    const envModel = process.env.OPENROUTER_MODEL || process.env.NVIDIA_MODEL;
-    // Avoid using ultra-tiny 2.6b model as sole primary if better models are available
-    const preferredEnvModel = envModel && envModel !== 'liquid/lfm-2.5-2.6b:free' ? envModel : null;
-    const list = [
-      preferredEnvModel,
-      'meta-llama/llama-3.3-70b-instruct:free',
-      'mistralai/mistral-small-24b-instruct-2501:free',
-      'google/gemma-3-27b-it:free',
-      'openrouter/free',
-    ].filter(Boolean);
-    return { provider: 'openrouter', apiKey, apiUrl, models: [...new Set(list)] };
-  }
-
-  return {
-    provider: 'nvidia',
-    apiKey,
-    apiUrl,
-    models: [
-      process.env.NVIDIA_MODEL || 'nvidia/nemotron-3.5-lightning-30b-a3b',
-      'meta/llama-3.3-70b-instruct',
-    ],
-  };
-};
+const { getProviderConfig, raceChatCompletion } = require('./aiProvider');
 
 const getApiKey = () => getProviderConfig().apiKey;
 const getNvidiaApiUrl = () => getProviderConfig().apiUrl;
@@ -473,85 +416,23 @@ ${boundedTranscript}
 
 Generate JSON analysis:`;
 
-  const callModel = async (model, useJsonFormat = true) => {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 8000);
-
-    try {
-      const payload = {
-        model,
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: userPrompt }
-        ],
-        max_tokens: 900,
-        temperature: 0.1,
-        stream: false
-      };
-      if (useJsonFormat) {
-        payload.response_format = { type: 'json_object' };
-      }
-
-      const response = await fetch(`${apiUrl}/chat/completions`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${apiKey}`,
-          'HTTP-Referer': 'https://syncora.app',
-          'X-Title': 'Syncora'
-        },
-        body: JSON.stringify(payload),
-        signal: controller.signal
-      });
-
-      clearTimeout(timeoutId);
-
-      if (!response.ok) {
-        const errorText = await response.text();
-        // If provider rejects response_format, retry once without it
-        if (useJsonFormat && response.status === 400 && /response_format|json_object/i.test(errorText)) {
-          return callModel(model, false);
-        }
-        throw new Error(`Model ${model} returned ${response.status}: ${errorText.slice(0, 120)}`);
-      }
-
-      const data = await response.json();
-      const rawAnswer = data.choices?.[0]?.message?.content || '';
-      if (!rawAnswer) {
-        throw new Error(`Model ${model} returned empty content`);
-      }
-
-      const parsed = parseAndRepairJSON(rawAnswer);
-      if (!parsed) {
-        throw new Error(`Model ${model} returned unparseable output`);
-      }
-
-      return sanitizeMeetingSummary(parsed, targetLanguage, transcriptText);
-    } finally {
-      clearTimeout(timeoutId);
-    }
-  };
-
-  // Race top 3 models in parallel for lowest latency; fall back to remaining if all fail
-  const primaryBatch = candidateModels.slice(0, 3);
-  const secondaryBatch = candidateModels.slice(3);
-
   try {
-    return await Promise.any(primaryBatch.map((model) => callModel(model, true)));
-  } catch (primaryErr) {
-    console.warn('[Meeting AI] Primary model batch failed:', primaryErr?.errors?.map(e => e.message).join(' | ') || primaryErr.message);
+    return await raceChatCompletion({
+      systemPrompt,
+      userPrompt,
+      max_tokens: 900,
+      temperature: 0.1,
+      timeoutMs: 8000,
+      jsonMode: true,
+      transform: (rawAnswer) => {
+        const parsed = parseAndRepairJSON(rawAnswer);
+        return parsed ? sanitizeMeetingSummary(parsed, targetLanguage, transcriptText) : null;
+      },
+    });
+  } catch (err) {
+    console.warn('[Meeting AI] All AI models exhausted or failed, falling back to extractive summary:', err.message);
+    return generateHeuristicSummary(transcriptText, targetLanguage);
   }
-
-  if (secondaryBatch.length > 0) {
-    try {
-      return await Promise.any(secondaryBatch.map((model) => callModel(model, true)));
-    } catch (secondaryErr) {
-      console.warn('[Meeting AI] Secondary model batch failed:', secondaryErr?.errors?.map(e => e.message).join(' | ') || secondaryErr.message);
-    }
-  }
-
-  console.warn('[Meeting AI] All AI models exhausted or failed, falling back to extractive summary.');
-  return generateHeuristicSummary(transcriptText, targetLanguage);
 };
 
 module.exports = {

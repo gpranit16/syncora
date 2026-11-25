@@ -125,39 +125,49 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
+  const remoteStreamRef = useRef<MediaStream | null>(null);
   const callIdRef = useRef<string | null>(null);
   const remoteUserRef = useRef<CallParticipant | null>(null);
   const callStateRef = useRef<CallState>(callState);
+  const callTypeRef = useRef<CallType>(callType);
+  const isInitiatorRef = useRef<boolean>(isInitiator);
   const earlyLocalCandidatesRef = useRef<RTCIceCandidateInit[]>([]);
   const pendingCandidatesRef = useRef<RTCIceCandidateInit[]>([]);
   const pendingOfferRef = useRef<RTCSessionDescriptionInit | null>(null);
   const timerRef = useRef<number | null>(null);
+  const callStartedAtRef = useRef<number | null>(null);
+  const cleanupTimeoutRef = useRef<number | null>(null);
+  const iceDisconnectTimerRef = useRef<number | null>(null);
+  const iceRestartCountRef = useRef<number>(0);
   const remoteAudioElRef = useRef<HTMLAudioElement | null>(null);
   const isAcquiringMediaRef = useRef<boolean>(false);
 
   callIdRef.current = callId;
   remoteUserRef.current = remoteUser;
   localStreamRef.current = localStream;
+  remoteStreamRef.current = remoteStream;
   callStateRef.current = callState;
+  callTypeRef.current = callType;
+  isInitiatorRef.current = isInitiator;
 
-  // Safe diagnostics logger
+  // Safe diagnostics logger (ref-based so socket effect never churns)
   const logDiagnostics = useCallback((tag: string) => {
     const pc = pcRef.current;
     const localAudio = localStreamRef.current?.getAudioTracks().length || 0;
     const localVideo = localStreamRef.current?.getVideoTracks().length || 0;
-    const remoteAudio = remoteStream?.getAudioTracks().length || 0;
-    const remoteVideo = remoteStream?.getVideoTracks().length || 0;
+    const remoteAudio = remoteStreamRef.current?.getAudioTracks().length || 0;
+    const remoteVideo = remoteStreamRef.current?.getVideoTracks().length || 0;
 
     console.log(
       `[WebRTC Diagnostics - ${tag}] ` +
-      `callType=${callType}, callState=${callStateRef.current}, ` +
+      `callType=${callTypeRef.current}, callState=${callStateRef.current}, ` +
       `localTracks=[Audio:${localAudio}, Video:${localVideo}], ` +
       `remoteTracks=[Audio:${remoteAudio}, Video:${remoteVideo}], ` +
       `signalingState=${pc?.signalingState || 'none'}, ` +
       `connectionState=${pc?.connectionState || 'none'}, ` +
       `iceConnectionState=${pc?.iceConnectionState || 'none'}`
     );
-  }, [callType, remoteStream]);
+  }, []);
 
   // Global background audio element for voice calls and uninterrupted remote audio
   useEffect(() => {
@@ -189,10 +199,22 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const cleanUpMediaAndPeer = useCallback(() => {
     stopAllTones();
 
+    if (cleanupTimeoutRef.current !== null) {
+      clearTimeout(cleanupTimeoutRef.current);
+      cleanupTimeoutRef.current = null;
+    }
+
+    if (iceDisconnectTimerRef.current !== null) {
+      clearTimeout(iceDisconnectTimerRef.current);
+      iceDisconnectTimerRef.current = null;
+    }
+
     if (timerRef.current !== null) {
       clearInterval(timerRef.current);
       timerRef.current = null;
     }
+    callStartedAtRef.current = null;
+    iceRestartCountRef.current = 0;
 
     if (localStreamRef.current) {
       console.log('[WebRTC Media] Stopping and releasing local hardware tracks...');
@@ -266,16 +288,26 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
   }, [cleanUpMediaAndPeer]);
 
-  // Duration timer
+  // Duration timer (preserves elapsed seconds across brief 'reconnecting' dips)
   useEffect(() => {
-    if (callState === 'connected') {
-      setSecondsElapsed(0);
-      timerRef.current = window.setInterval(() => {
-        setSecondsElapsed((prev) => prev + 1);
-      }, 1000);
+    if (callState === 'connected' || callState === 'reconnecting') {
+      if (callStartedAtRef.current === null && callState === 'connected') {
+        callStartedAtRef.current = Date.now();
+        setSecondsElapsed(0);
+      }
+      if (timerRef.current === null && callStartedAtRef.current !== null) {
+        timerRef.current = window.setInterval(() => {
+          if (callStartedAtRef.current !== null) {
+            setSecondsElapsed(Math.floor((Date.now() - callStartedAtRef.current) / 1000));
+          }
+        }, 1000);
+      }
     } else if (timerRef.current !== null) {
       clearInterval(timerRef.current);
       timerRef.current = null;
+      if (callState === 'idle' || callState === 'ended') {
+        callStartedAtRef.current = null;
+      }
     }
   }, [callState]);
 
@@ -348,27 +380,94 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
         event.track.onended = syncRemoteStream;
       };
 
+      const triggerIceRestart = async () => {
+        if (pcRef.current !== pc || pc.signalingState === 'closed') return;
+        if (iceRestartCountRef.current >= 2) {
+          setCallError('Connection lost. Please try again.');
+          endCall();
+          return;
+        }
+        iceRestartCountRef.current += 1;
+        setCallState('reconnecting');
+        console.warn(`[WebRTC] Attempting ICE restart #${iceRestartCountRef.current}...`);
+
+        try {
+          if (typeof pc.restartIce === 'function') {
+            pc.restartIce();
+          }
+          // Initiator sends an iceRestart offer; receiver waits briefly and also sends one if needed
+          if (isInitiatorRef.current && callIdRef.current && pc.signalingState === 'stable') {
+            const offer = await pc.createOffer({ iceRestart: true });
+            await pc.setLocalDescription(offer);
+            emitWebrtcSignal({
+              call_id: callIdRef.current,
+              target_user_id: targetUserId,
+              signal: { type: 'offer', sdp: offer.sdp },
+            });
+          }
+        } catch (restartErr) {
+          console.warn('[WebRTC] ICE restart error:', restartErr);
+        }
+
+        // If still failed/disconnected after 6s, give up cleanly
+        if (iceDisconnectTimerRef.current !== null) {
+          clearTimeout(iceDisconnectTimerRef.current);
+        }
+        iceDisconnectTimerRef.current = window.setTimeout(() => {
+          if (
+            pcRef.current === pc &&
+            (pc.iceConnectionState === 'failed' || pc.connectionState === 'failed')
+          ) {
+            if (iceRestartCountRef.current < 2) {
+              triggerIceRestart();
+            } else {
+              setCallError('Connection lost. Please try again.');
+              endCall();
+            }
+          }
+        }, 6000);
+      };
+
       pc.onconnectionstatechange = () => {
         console.log(`[WebRTC] connectionState changed: ${pc.connectionState}`);
         if (pc.connectionState === 'connected') {
+          if (iceDisconnectTimerRef.current !== null) {
+            clearTimeout(iceDisconnectTimerRef.current);
+            iceDisconnectTimerRef.current = null;
+          }
+          iceRestartCountRef.current = 0;
           setCallState('connected');
           stopAllTones();
+        } else if (pc.connectionState === 'disconnected') {
+          setCallState((prev) => (prev === 'connected' ? 'reconnecting' : prev));
         } else if (pc.connectionState === 'failed') {
-          setCallError('Connection lost. Please try again.');
-          endCall();
+          triggerIceRestart();
         }
       };
 
       pc.oniceconnectionstatechange = () => {
         console.log(`[WebRTC] iceConnectionState changed: ${pc.iceConnectionState}`);
         if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+          if (iceDisconnectTimerRef.current !== null) {
+            clearTimeout(iceDisconnectTimerRef.current);
+            iceDisconnectTimerRef.current = null;
+          }
+          iceRestartCountRef.current = 0;
           setCallState('connected');
           stopAllTones();
         } else if (pc.iceConnectionState === 'disconnected') {
-          setCallState('reconnecting');
+          setCallState((prev) => (prev === 'connected' ? 'reconnecting' : prev));
+          if (iceDisconnectTimerRef.current !== null) {
+            clearTimeout(iceDisconnectTimerRef.current);
+          }
+          // Wait 2.5s for natural ICE recovery before triggering an ICE restart
+          iceDisconnectTimerRef.current = window.setTimeout(() => {
+            if (pcRef.current === pc && pc.iceConnectionState === 'disconnected') {
+              triggerIceRestart();
+            }
+          }, 2500);
         } else if (pc.iceConnectionState === 'failed') {
-          setCallError('Connection lost. Please try again.');
-          endCall();
+          triggerIceRestart();
         }
       };
 
@@ -450,6 +549,7 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
 
     const handleCallRejected = (data: { call_id?: string; reason?: string; message?: string }) => {
+      if (data.call_id && callIdRef.current && data.call_id !== callIdRef.current) return;
       stopAllTones();
       playEndCallTone();
       const reasonMsg =
@@ -459,7 +559,8 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setCallError(reasonMsg);
       setCallState('ended');
 
-      setTimeout(() => {
+      if (cleanupTimeoutRef.current !== null) clearTimeout(cleanupTimeoutRef.current);
+      cleanupTimeoutRef.current = window.setTimeout(() => {
         cleanUpMediaAndPeer();
         setCallState('idle');
         setCallError(null);
@@ -470,13 +571,16 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
 
     const handleCallEnded = (data: { call_id?: string; reason?: string }) => {
+      if (data.call_id && callIdRef.current && data.call_id !== callIdRef.current) return;
+      if (callStateRef.current === 'idle') return;
       stopAllTones();
       playEndCallTone();
       const endMsg = data.reason === 'disconnected' ? 'User disconnected.' : 'Call ended.';
       setCallError(endMsg);
       setCallState('ended');
 
-      setTimeout(() => {
+      if (cleanupTimeoutRef.current !== null) clearTimeout(cleanupTimeoutRef.current);
+      cleanupTimeoutRef.current = window.setTimeout(() => {
         cleanUpMediaAndPeer();
         setCallState('idle');
         setCallError(null);
@@ -489,6 +593,7 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const handleWebrtcSignal = async (data: { call_id: string; from_user_id: number; signal: any }) => {
       const { signal } = data;
       if (!signal) return;
+      if (data.call_id && callIdRef.current && data.call_id !== callIdRef.current) return;
 
       const pc = pcRef.current;
 
@@ -507,7 +612,18 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
       } else if (pc) {
         if (signal.type === 'offer' && signal.sdp) {
           try {
+            if (pc.signalingState !== 'stable') {
+              await pc.setLocalDescription({ type: 'rollback' }).catch(() => {});
+            }
             await pc.setRemoteDescription(new RTCSessionDescription({ type: 'offer', sdp: signal.sdp }));
+            while (pendingCandidatesRef.current.length > 0) {
+              const cand = pendingCandidatesRef.current.shift();
+              if (cand) {
+                try {
+                  await pc.addIceCandidate(new RTCIceCandidate(cand));
+                } catch {}
+              }
+            }
             const answer = await pc.createAnswer();
             await pc.setLocalDescription(answer);
             emitWebrtcSignal({
@@ -521,7 +637,17 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
           }
         } else if (signal.type === 'answer' && signal.sdp) {
           try {
-            await pc.setRemoteDescription(new RTCSessionDescription({ type: 'answer', sdp: signal.sdp }));
+            if (pc.signalingState === 'have-local-offer') {
+              await pc.setRemoteDescription(new RTCSessionDescription({ type: 'answer', sdp: signal.sdp }));
+              while (pendingCandidatesRef.current.length > 0) {
+                const cand = pendingCandidatesRef.current.shift();
+                if (cand) {
+                  try {
+                    await pc.addIceCandidate(new RTCIceCandidate(cand));
+                  } catch {}
+                }
+              }
+            }
             logDiagnostics('Remote Answer Processed');
           } catch (err) {
             console.error('[WebRTC SDP] Error handling remote answer:', err);
@@ -536,7 +662,8 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setCallError(data.message || 'Call failed.');
       setCallState('ended');
 
-      setTimeout(() => {
+      if (cleanupTimeoutRef.current !== null) clearTimeout(cleanupTimeoutRef.current);
+      cleanupTimeoutRef.current = window.setTimeout(() => {
         cleanUpMediaAndPeer();
         setCallState('idle');
         setCallError(null);
@@ -547,7 +674,14 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
 
     const handleSocketDisconnect = () => {
-      console.warn('[WebRTC Call] Socket disconnected, cleaning up call state...');
+      // Do NOT kill an already connected P2P WebRTC call on a momentary Socket.IO blip;
+      // WebRTC media flows P2P and Socket.IO will auto-reconnect.
+      if (callStateRef.current === 'connected' || callStateRef.current === 'reconnecting') {
+        console.warn('[WebRTC Call] Socket momentarily disconnected during active call; keeping WebRTC session alive.');
+        return;
+      }
+      if (callStateRef.current === 'idle') return;
+      console.warn('[WebRTC Call] Socket disconnected before call connected, cleaning up call state...');
       stopAllTones();
       cleanUpMediaAndPeer();
       setCallState('idle');
@@ -779,7 +913,8 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
     });
 
     setCallState('ended');
-    setTimeout(() => {
+    if (cleanupTimeoutRef.current !== null) clearTimeout(cleanupTimeoutRef.current);
+    cleanupTimeoutRef.current = window.setTimeout(() => {
       cleanUpMediaAndPeer();
       setCallState('idle');
       setIncomingCall(null);

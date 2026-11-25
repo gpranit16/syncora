@@ -74,9 +74,12 @@ app.get("/api/protected", authMiddleware, (req, res) => {
   });
 });
 
-// Socket.io setup
+// Socket.io setup (tuned pingTimeout/pingInterval for production WebRTC + mobile/proxy stability)
 const io = new Server(server, {
   cors: corsOptions,
+  pingTimeout: 60000,
+  pingInterval: 25000,
+  connectTimeout: 45000,
 });
 
 app.set("io", io);

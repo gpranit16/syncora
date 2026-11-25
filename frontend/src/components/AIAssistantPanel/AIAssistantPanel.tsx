@@ -206,10 +206,15 @@ const AIAssistantPanel: React.FC<AIAssistantPanelProps> = ({ contextType, contex
           { role: 'assistant', content: data.message || 'Unable to get a response.', isError: true },
         ]);
       }
-    } catch {
+    } catch (err: any) {
+      const serverMsg = err?.response?.data?.message;
       setMessages((prev) => [
         ...prev,
-        { role: 'assistant', content: 'AI service is temporarily unavailable. Please try again.', isError: true },
+        {
+          role: 'assistant',
+          content: serverMsg || 'AI service is temporarily unavailable. Please try again.',
+          isError: true,
+        },
       ]);
     } finally {
       setIsLoading(false);

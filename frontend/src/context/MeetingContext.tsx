@@ -136,12 +136,24 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const peerConnectionsRef = useRef<Map<string, RTCPeerConnection>>(new Map());
   const candidateQueueRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
+  const iceRestartAttemptsRef = useRef<Map<string, number>>(new Map());
+  const iceDisconnectTimersRef = useRef<Map<string, number>>(new Map());
   const remoteStreamMapRef = useRef<Map<string, MediaStream>>(new Map());
   const localStreamRef = useRef<MediaStream | null>(null);
   const screenStreamRef = useRef<MediaStream | null>(null);
   const savedCameraTrackRef = useRef<MediaStreamTrack | null>(null);
   const meetingRef = useRef<Meeting | null>(null);
+  const userRef = useRef(user);
+  const meetingStatusRef = useRef<MeetingStatus>(meetingStatus);
+  const isMutedRef = useRef<boolean>(isMuted);
+  const isCameraOffRef = useRef<boolean>(isCameraOff);
+  const mySocketIdRef = useRef<string | null>(mySocketId);
   meetingRef.current = meeting;
+  userRef.current = user;
+  meetingStatusRef.current = meetingStatus;
+  isMutedRef.current = isMuted;
+  isCameraOffRef.current = isCameraOff;
+  mySocketIdRef.current = mySocketId;
 
   // Cleanup helper
   const cleanUpMediaAndPeers = useCallback(() => {
@@ -172,6 +184,10 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setLocalStream(null);
 
     // Close all peer connections
+    iceDisconnectTimersRef.current.forEach((timerId) => clearTimeout(timerId));
+    iceDisconnectTimersRef.current.clear();
+    iceRestartAttemptsRef.current.clear();
+
     peerConnectionsRef.current.forEach((pc) => {
       try {
         pc.close();
@@ -347,16 +363,83 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       syncRemoteTracksFromPeer(remoteSocketId, pc);
     };
 
+    const clearPeerIceTimer = () => {
+      const existingTimer = iceDisconnectTimersRef.current.get(remoteSocketId);
+      if (existingTimer !== undefined) {
+        clearTimeout(existingTimer);
+        iceDisconnectTimersRef.current.delete(remoteSocketId);
+      }
+    };
+
+    const removeFailedPeer = () => {
+      clearPeerIceTimer();
+      iceRestartAttemptsRef.current.delete(remoteSocketId);
+      peerConnectionsRef.current.delete(remoteSocketId);
+      remoteStreamMapRef.current.delete(remoteSocketId);
+      setRemoteStreams((prev) => {
+        const updated = new Map(prev);
+        updated.delete(remoteSocketId);
+        return updated;
+      });
+    };
+
+    const attemptPeerIceRestart = async () => {
+      if (peerConnectionsRef.current.get(remoteSocketId) !== pc || pc.signalingState === 'closed') return;
+      const attempts = iceRestartAttemptsRef.current.get(remoteSocketId) || 0;
+      if (attempts >= 2) {
+        removeFailedPeer();
+        return;
+      }
+      iceRestartAttemptsRef.current.set(remoteSocketId, attempts + 1);
+      console.warn(`[WebRTC Meeting] Attempting ICE restart #${attempts + 1} with ${remoteSocketId}`);
+
+      try {
+        if (typeof pc.restartIce === 'function') {
+          pc.restartIce();
+        }
+        // Deterministically pick one side to send the restart offer to minimize glare
+        const localId = mySocketIdRef.current || '';
+        if (localId && localId < remoteSocketId && pc.signalingState === 'stable' && meetingRef.current) {
+          const offer = await pc.createOffer({ iceRestart: true });
+          await pc.setLocalDescription(offer);
+          emitMeetingSignal({
+            meeting_code: meetingRef.current.meeting_code,
+            target_socket_id: remoteSocketId,
+            signal: { type: 'offer', sdp: offer.sdp },
+          });
+        }
+      } catch (err) {
+        console.warn(`[WebRTC Meeting] ICE restart error for ${remoteSocketId}:`, err);
+      }
+    };
+
     pc.onconnectionstatechange = () => {
       console.log(`[WebRTC] Connection state with ${remoteSocketId}: ${pc.connectionState}`);
-      if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
-        peerConnectionsRef.current.delete(remoteSocketId);
-        remoteStreamMapRef.current.delete(remoteSocketId);
-        setRemoteStreams((prev) => {
-          const updated = new Map(prev);
-          updated.delete(remoteSocketId);
-          return updated;
-        });
+      if (pc.connectionState === 'connected') {
+        clearPeerIceTimer();
+        iceRestartAttemptsRef.current.set(remoteSocketId, 0);
+      } else if (pc.connectionState === 'closed') {
+        removeFailedPeer();
+      } else if (pc.connectionState === 'failed') {
+        attemptPeerIceRestart();
+      }
+    };
+
+    pc.oniceconnectionstatechange = () => {
+      console.log(`[WebRTC] ICE connection state with ${remoteSocketId}: ${pc.iceConnectionState}`);
+      if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+        clearPeerIceTimer();
+        iceRestartAttemptsRef.current.set(remoteSocketId, 0);
+      } else if (pc.iceConnectionState === 'disconnected') {
+        clearPeerIceTimer();
+        const timerId = window.setTimeout(() => {
+          if (peerConnectionsRef.current.get(remoteSocketId) === pc && pc.iceConnectionState === 'disconnected') {
+            attemptPeerIceRestart();
+          }
+        }, 2500);
+        iceDisconnectTimersRef.current.set(remoteSocketId, timerId);
+      } else if (pc.iceConnectionState === 'failed') {
+        attemptPeerIceRestart();
       }
     };
 
@@ -770,6 +853,34 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }
     };
 
+    const handleSocketReconnect = () => {
+      const currentUser = userRef.current;
+      if (meetingStatusRef.current === 'in_meeting' && meetingRef.current && currentUser) {
+        console.log('[WebRTC Meeting] Socket reconnected mid-meeting — re-joining meeting room...');
+        // Close stale peer connections cleanly; meeting_joined_success will establish fresh mesh offers
+        peerConnectionsRef.current.forEach((pc) => {
+          try {
+            pc.close();
+          } catch (_) {}
+        });
+        peerConnectionsRef.current.clear();
+        candidateQueueRef.current.clear();
+        remoteStreamMapRef.current.clear();
+        setRemoteStreams(new Map());
+
+        emitMeetingJoin({
+          meeting_code: meetingRef.current.meeting_code,
+          user_id: currentUser.user_id,
+          user_name: currentUser.name || 'User',
+          user_avatar: (currentUser as any).avatar || null,
+          user_email: currentUser.email || null,
+          is_muted: isMutedRef.current,
+          is_camera_off: isCameraOffRef.current,
+        });
+      }
+    };
+
+    socket.on('connect', handleSocketReconnect);
     socket.on('meeting_joined_success', handleMeetingJoinedSuccess);
     socket.on('meeting_user_joined', handleMeetingUserJoined);
     socket.on('meeting_signal', handleMeetingSignal);
@@ -786,6 +897,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     socket.on('meeting_error', handleMeetingError);
 
     return () => {
+      socket.off('connect', handleSocketReconnect);
       socket.off('meeting_joined_success', handleMeetingJoinedSuccess);
       socket.off('meeting_user_joined', handleMeetingUserJoined);
       socket.off('meeting_signal', handleMeetingSignal);

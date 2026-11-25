@@ -1,28 +1,9 @@
 const db = require('../config/db');
+const { getProviderConfig, raceChatCompletion } = require('../services/aiProvider');
 
-const getApiKey = () => {
-  const raw = process.env.OPENROUTER_API_KEY || process.env.NVIDIA_API_KEY || '';
-  return raw.trim().replace(/^["']|["']$/g, '').replace(/[\r\n\t]/g, '');
-};
-
-const getNvidiaApiUrl = () => {
-  if (process.env.NVIDIA_API_URL) return process.env.NVIDIA_API_URL;
-  const key = getApiKey();
-  if (key.startsWith('sk-or-') || process.env.OPENROUTER_API_KEY) {
-    return 'https://openrouter.ai/api/v1';
-  }
-  return 'https://integrate.api.nvidia.com/v1';
-};
-
-const getNvidiaModel = () => {
-  if (process.env.NVIDIA_MODEL) return process.env.NVIDIA_MODEL;
-  if (process.env.OPENROUTER_MODEL) return process.env.OPENROUTER_MODEL;
-  const key = getApiKey();
-  if (key.startsWith('sk-or-') || process.env.OPENROUTER_API_KEY) {
-    return 'liquid/lfm-2.5-2.6b:free';
-  }
-  return 'nvidia/nemotron-3.5-lightning-30b-a3b';
-};
+const getApiKey = () => getProviderConfig().apiKey;
+const getNvidiaApiUrl = () => getProviderConfig().apiUrl;
+const getNvidiaModel = () => getProviderConfig().models[0];
 
 const MAX_CONTEXT_MESSAGES = 30;
 const MAX_CONTEXT_TASKS = 40;
@@ -96,68 +77,16 @@ const stripThinking = (text, userQuestion = '') => {
 };
 
 /**
- * Fast LLM execution helper with multi-model fallback and per-request timeout.
+ * Fast LLM execution helper with parallel multi-model racing and per-request timeout.
  */
 const executeLLMCall = async (systemPrompt, userPrompt, userQuestion = '', options = {}) => {
-  const primaryModel = getNvidiaModel();
-  const candidateModels = [
-    primaryModel,
-    'liquid/lfm-2.5-2.6b:free',
-    'z-ai/glm-5.2:free',
-    'nex-agi/nex-n2.5-mini:free',
-    'nvidia/nemotron-3.5-lightning:free'
-  ].filter((m, idx, arr) => arr.indexOf(m) === idx);
-
-  let lastError = null;
-  const timeoutMs = options.timeoutMs || 10000;
-
-  for (const model of candidateModels) {
-    try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-
-      const apiKey = getApiKey();
-      const response = await fetch(`${getNvidiaApiUrl()}/chat/completions`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${apiKey}`,
-          'HTTP-Referer': 'https://syncora.app',
-          'X-Title': 'Syncora'
-        },
-        body: JSON.stringify({
-          model,
-          messages: [
-            { role: 'system', content: systemPrompt },
-            { role: 'user', content: userPrompt }
-          ],
-          max_tokens: options.max_tokens || 800,
-          temperature: options.temperature !== undefined ? options.temperature : 0.2,
-        }),
-        signal: controller.signal
-      });
-
-      clearTimeout(timeoutId);
-
-      if (!response.ok) {
-        const errorText = await response.text();
-        console.warn(`Model ${model} failed (${response.status}):`, errorText.slice(0, 100));
-        lastError = new Error(`Model ${model} returned ${response.status}`);
-        continue;
-      }
-
-      const data = await response.json();
-      const rawAnswer = data.choices?.[0]?.message?.content || '';
-      if (rawAnswer) {
-        return rawAnswer;
-      }
-    } catch (err) {
-      console.warn(`Model ${model} error / timeout:`, err.message);
-      lastError = err;
-    }
-  }
-
-  throw lastError || new Error('All AI models unavailable');
+  return raceChatCompletion({
+    systemPrompt,
+    userPrompt,
+    max_tokens: options.max_tokens || 800,
+    temperature: options.temperature !== undefined ? options.temperature : 0.2,
+    timeoutMs: options.timeoutMs || 8000,
+  });
 };
 
 const checkChannelMembership = async (channelId, userId) => {

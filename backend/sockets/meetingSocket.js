@@ -8,6 +8,8 @@ const {
 
 // Map<meetingCode, { meetingId, title, hostUserId, participants: Map<socketId, ParticipantObject> }>
 const activeMeetingRooms = new Map();
+// Grace timers for brief socket reconnects mid-meeting: key `${meetingCode}:${userId}`
+const pendingMeetingDisconnectTimers = new Map();
 
 /**
  * Persist a Deepgram final transcript segment to the meeting_transcripts table.
@@ -179,6 +181,26 @@ const meetingSocket = (io, socket, onlineUsers) => {
       }
 
       const room = activeMeetingRooms.get(meeting_code);
+
+      // Cancel any pending disconnect grace timer if this user reconnected
+      const graceKey = `${meeting_code}:${Number(user_id)}`;
+      if (pendingMeetingDisconnectTimers.has(graceKey)) {
+        clearTimeout(pendingMeetingDisconnectTimers.get(graceKey));
+        pendingMeetingDisconnectTimers.delete(graceKey);
+      }
+
+      // Clean up any stale socket entry for the same user_id (e.g. after a brief socket reconnect)
+      for (const [oldSocketId, oldParticipant] of room.participants.entries()) {
+        if (Number(oldParticipant.userId) === Number(user_id) && oldSocketId !== socket.id) {
+          room.participants.delete(oldSocketId);
+          socket.to(roomName).emit("meeting_user_left", {
+            socket_id: oldSocketId,
+            user_id: Number(user_id),
+            reason: "reconnected",
+          });
+        }
+      }
+
       const participantInfo = {
         socketId: socket.id,
         userId: Number(user_id),
@@ -902,7 +924,7 @@ const saveRoomTranscript = async (room, meetingCode) => {
   }
 };
 
-// Cleanup helper called on socket disconnect
+// Cleanup helper called on socket disconnect (with grace window for brief socket reconnects)
 const handleMeetingDisconnect = async (io, socket) => {
   // Stop any active Deepgram session for this socket
   await stopDeepgramSession(socket.id).catch(() => {});
@@ -910,57 +932,71 @@ const handleMeetingDisconnect = async (io, socket) => {
   for (const [code, room] of activeMeetingRooms.entries()) {
     if (room.participants.has(socket.id)) {
       const p = room.participants.get(socket.id);
-      room.participants.delete(socket.id);
+      const disconnectedSocketId = socket.id;
+      const graceKey = `${code}:${Number(p.userId)}`;
 
-      if (room.screenPresenter && room.screenPresenter.socketId === socket.id) {
-        room.screenPresenter = null;
-        io.to(`meeting_${code}`).emit("meeting_screen_share_status", {
-          socket_id: socket.id,
-          is_sharing: false,
-        });
+      if (pendingMeetingDisconnectTimers.has(graceKey)) {
+        clearTimeout(pendingMeetingDisconnectTimers.get(graceKey));
       }
 
-      const roomName = `meeting_${code}`;
-      socket.leave(roomName);
+      const timer = setTimeout(() => {
+        pendingMeetingDisconnectTimers.delete(graceKey);
+        const latestRoom = activeMeetingRooms.get(code);
+        if (!latestRoom || !latestRoom.participants.has(disconnectedSocketId)) return;
 
-      io.to(roomName).emit("meeting_user_left", {
-        socket_id: socket.id,
-        user_id: p.userId,
-        reason: "disconnected",
-      });
+        latestRoom.participants.delete(disconnectedSocketId);
 
-      db.promise().query(
-        "UPDATE meeting_participants SET status = 'left', left_at = NOW() WHERE meeting_id = ? AND user_id = ?",
-        [room.meetingId, p.userId]
-      ).catch(err => console.error("meeting disconnect DB err:", err.message));
-
-      if (room.participants.size === 0) {
-        saveRoomTranscript(room, code).catch(err => console.error("saveRoomTranscript disconnect error:", err.message));
-        activeMeetingRooms.delete(code);
-        if (room.channelId) {
-          io.to(`channel_${room.channelId}`).emit("meeting_channel_ended", {
-            channel_id: Number(room.channelId),
-            meeting_id: Number(room.meetingId),
-            meeting_code: code,
+        if (latestRoom.screenPresenter && latestRoom.screenPresenter.socketId === disconnectedSocketId) {
+          latestRoom.screenPresenter = null;
+          io.to(`meeting_${code}`).emit("meeting_screen_share_status", {
+            socket_id: disconnectedSocketId,
+            is_sharing: false,
           });
-
-          const duration = room.createdAt ? Math.floor((Date.now() - new Date(room.createdAt).getTime()) / 1000) : 0;
-          recordMeetingEndHistory({
-            meetingId: room.meetingId,
-            meetingCode: code,
-            channelId: room.channelId,
-            hostId: room.hostUserId,
-            title: room.title,
-            mode: room.meetingType,
-            duration,
-            io,
-          }).catch(err => console.error("recordMeetingEndHistory disconnect error:", err.message));
         }
+
+        const roomName = `meeting_${code}`;
+        io.to(roomName).emit("meeting_user_left", {
+          socket_id: disconnectedSocketId,
+          user_id: p.userId,
+          reason: "disconnected",
+        });
+
         db.promise().query(
-          "UPDATE meetings SET status = 'ended', ended_at = NOW() WHERE meeting_code = ?",
-          [code]
-        ).catch(err => console.error("auto-end disconnect DB err:", err.message));
-      }
+          "UPDATE meeting_participants SET status = 'left', left_at = NOW() WHERE meeting_id = ? AND user_id = ?",
+          [latestRoom.meetingId, p.userId]
+        ).catch(err => console.error("meeting disconnect DB err:", err.message));
+
+        if (latestRoom.participants.size === 0) {
+          saveRoomTranscript(latestRoom, code).catch(err => console.error("saveRoomTranscript disconnect error:", err.message));
+          activeMeetingRooms.delete(code);
+          if (latestRoom.channelId) {
+            io.to(`channel_${latestRoom.channelId}`).emit("meeting_channel_ended", {
+              channel_id: Number(latestRoom.channelId),
+              meeting_id: Number(latestRoom.meetingId),
+              meeting_code: code,
+            });
+
+            const duration = latestRoom.createdAt ? Math.floor((Date.now() - new Date(latestRoom.createdAt).getTime()) / 1000) : 0;
+            recordMeetingEndHistory({
+              meetingId: latestRoom.meetingId,
+              meetingCode: code,
+              channelId: latestRoom.channelId,
+              hostId: latestRoom.hostUserId,
+              title: latestRoom.title,
+              mode: latestRoom.meetingType,
+              duration,
+              io,
+            }).catch(err => console.error("recordMeetingEndHistory disconnect error:", err.message));
+          }
+          db.promise().query(
+            "UPDATE meetings SET status = 'ended', ended_at = NOW() WHERE meeting_code = ?",
+            [code]
+          ).catch(err => console.error("auto-end disconnect DB err:", err.message));
+        }
+      }, 4000);
+
+      if (typeof timer.unref === "function") timer.unref();
+      pendingMeetingDisconnectTimers.set(graceKey, timer);
     }
   }
 };
