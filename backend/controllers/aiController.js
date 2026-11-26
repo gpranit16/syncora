@@ -233,27 +233,224 @@ const formatTasksForPrompt = (tasks, currentUserName) => {
 };
 
 /**
- * Robust parser to extract action block from JSON or tool-call syntax (e.g. <|tool_call_start|>[task_create(...)]).
+ * Extract balanced JSON object candidates from raw LLM output (handles prose + markdown fences).
  */
-const parseActionFromResponse = (rawText, currentUserName, userId) => {
+const extractJsonObjects = (text) => {
+  const cleaned = text
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/<thought>[\s\S]*?<\/thought>/gi, '')
+    .replace(/```(?:json)?/gi, '')
+    .replace(/```/g, '');
+
+  const candidates = [];
+  let depth = 0;
+  let start = -1;
+  let inString = false;
+  let escape = false;
+
+  for (let i = 0; i < cleaned.length; i++) {
+    const ch = cleaned[i];
+    if (escape) {
+      escape = false;
+      continue;
+    }
+    if (ch === '\\' && inString) {
+      escape = true;
+      continue;
+    }
+    if (ch === '"') {
+      inString = !inString;
+      continue;
+    }
+    if (inString) continue;
+    if (ch === '{') {
+      if (depth === 0) start = i;
+      depth += 1;
+    } else if (ch === '}' && depth > 0) {
+      depth -= 1;
+      if (depth === 0 && start !== -1) {
+        candidates.push(cleaned.slice(start, i + 1));
+        start = -1;
+      }
+    }
+  }
+  return candidates;
+};
+
+const normalizeTaskId = (rawId) => {
+  if (rawId === null || rawId === undefined || rawId === '') return null;
+  const cleaned = String(rawId).replace(/^#/, '').trim();
+  const num = Number(cleaned);
+  return Number.isInteger(num) && num > 0 ? num : null;
+};
+
+const normalizeTaskStatus = (rawStatus) => {
+  if (!rawStatus || typeof rawStatus !== 'string') return undefined;
+  const s = rawStatus.trim().toLowerCase().replace(/[\s-]+/g, '_');
+  if (['completed', 'complete', 'done', 'finished'].includes(s)) return 'completed';
+  if (['in_progress', 'doing', 'started', 'working', 'active'].includes(s)) return 'in_progress';
+  if (['pending', 'todo', 'open', 'backlog'].includes(s)) return 'pending';
+  return undefined;
+};
+
+const normalizeTaskPriority = (rawPriority) => {
+  if (!rawPriority || typeof rawPriority !== 'string') return undefined;
+  const p = rawPriority.trim().toLowerCase();
+  if (['high', 'urgent', 'critical', 'p0', 'p1'].includes(p)) return 'high';
+  if (['medium', 'normal', 'moderate', 'p2'].includes(p)) return 'medium';
+  if (['low', 'minor', 'p3'].includes(p)) return 'low';
+  return undefined;
+};
+
+const normalizeTaskDueDate = (rawDate) => {
+  if (rawDate === null) return null;
+  if (!rawDate || typeof rawDate !== 'string') return undefined;
+  const trimmed = rawDate.trim();
+  if (!trimmed || ['none', 'null', 'n/a'].includes(trimmed.toLowerCase())) return null;
+  const isoPrefix = trimmed.match(/^(\d{4}-\d{2}-\d{2})/);
+  if (isoPrefix) return isoPrefix[1];
+  const parsed = Date.parse(trimmed);
+  if (!isNaN(parsed)) return new Date(parsed).toISOString().split('T')[0];
+  return undefined;
+};
+
+const resolveTaskFromList = (tasks, rawTaskId, rawTitle) => {
+  if (!Array.isArray(tasks) || tasks.length === 0) return null;
+  const numericId = normalizeTaskId(rawTaskId);
+  if (numericId !== null) {
+    const byId = tasks.find((t) => Number(t.task_id) === numericId);
+    if (byId) return byId;
+  }
+  if (rawTitle && typeof rawTitle === 'string' && rawTitle.trim()) {
+    const q = rawTitle.trim().toLowerCase();
+    const exact = tasks.find((t) => (t.title || '').trim().toLowerCase() === q);
+    if (exact) return exact;
+    const partial = tasks.find(
+      (t) =>
+        (t.title || '').toLowerCase().includes(q) ||
+        q.includes((t.title || '').toLowerCase())
+    );
+    if (partial) return partial;
+  }
+  return null;
+};
+
+/**
+ * Robust parser to extract action block from JSON or tool-call syntax (create, update, delete, schedule_meeting).
+ */
+const parseActionFromResponse = (rawText, currentUserName = 'User', userId = null, tasks = []) => {
   if (!rawText || typeof rawText !== 'string') return null;
 
-  // 1. Try standard JSON action match
-  const jsonMatch = rawText.match(/\{[\s\S]*"action"\s*:\s*true[\s\S]*\}/);
-  if (jsonMatch) {
-    try {
-      const actionData = JSON.parse(jsonMatch[0]);
-      if (actionData.action === true) {
-        if (actionData.fields && actionData.fields.assigned_to_name) {
-          const name = actionData.fields.assigned_to_name.toLowerCase();
-          if (name === 'me' || name === currentUserName.toLowerCase()) {
-            actionData.fields.assigned_to_name = currentUserName;
-            actionData.fields._assigned_to_self = true;
-            actionData.fields._assigned_to_user_id = userId;
-          }
-        }
-        return actionData;
+  const normalizeActionObject = (actionData) => {
+    if (!actionData || typeof actionData !== 'object') return null;
+
+    const rawType = String(
+      actionData.type ||
+      (typeof actionData.action === 'string' ? actionData.action : '')
+    ).trim().toLowerCase();
+
+    let type = null;
+    if (['create', 'add', 'new', 'create_task'].includes(rawType)) type = 'create';
+    else if (['update', 'edit', 'modify', 'mark', 'update_task'].includes(rawType)) type = 'update';
+    else if (['delete', 'remove', 'del', 'delete_task', 'remove_task'].includes(rawType)) type = 'delete';
+    else if (['schedule_meeting', 'meeting', 'create_meeting'].includes(rawType)) type = 'schedule_meeting';
+
+    if (!type && actionData.action === true) {
+      type = actionData.meeting_data ? 'schedule_meeting' : (actionData.task_id ? 'update' : 'create');
+    }
+    if (!type || (!actionData.action && !actionData.type)) return null;
+
+    if (type === 'schedule_meeting') {
+      const mData = actionData.meeting_data || {
+        title: actionData.title || actionData.topic || 'Meeting',
+        scheduled_start_time: actionData.scheduled_start_time || actionData.due_date || null,
+        mode: actionData.mode || 'video',
+      };
+      return {
+        action: true,
+        type: 'schedule_meeting',
+        task_id: null,
+        fields: {},
+        meeting_data: {
+          title: mData.title || 'Team Meeting',
+          scheduled_start_time: mData.scheduled_start_time || null,
+          mode: mData.mode === 'voice' ? 'voice' : 'video',
+        },
+        preview:
+          actionData.preview ||
+          `Schedule meeting '${mData.title || 'Team Meeting'}' for ${mData.scheduled_start_time || 'scheduled time'}`,
+      };
+    }
+
+    // Merge nested fields with top-level flat fields (handles models that omit nested "fields")
+    const src = { ...actionData, ...(actionData.fields || {}) };
+    let taskId = normalizeTaskId(src.task_id ?? actionData.task_id);
+    const rawTitle = typeof src.title === 'string' ? src.title.trim() : undefined;
+
+    if (type === 'update' || type === 'delete') {
+      const matched = resolveTaskFromList(tasks, taskId, rawTitle);
+      if (matched) {
+        taskId = Number(matched.task_id);
       }
+      if (!taskId) return null; // Cannot update/delete an unknown task
+    }
+
+    const fields = {};
+    if (rawTitle) fields.title = rawTitle;
+    if (src.description !== undefined) fields.description = src.description;
+
+    const normPriority = normalizeTaskPriority(src.priority);
+    if (normPriority) fields.priority = normPriority;
+    else if (type === 'create') fields.priority = 'medium';
+
+    const normStatus = normalizeTaskStatus(src.status);
+    if (normStatus) fields.status = normStatus;
+    else if (type === 'create') fields.status = 'pending';
+
+    const normDue = normalizeTaskDueDate(src.due_date);
+    if (normDue !== undefined) fields.due_date = normDue;
+
+    const assigneeRaw = src.assigned_to_name || src.assignee;
+    if (typeof assigneeRaw === 'string' && assigneeRaw.trim()) {
+      const trimmedName = assigneeRaw.trim();
+      const lowerName = trimmedName.toLowerCase();
+      if (lowerName === 'me' || lowerName === 'myself' || lowerName === String(currentUserName).toLowerCase()) {
+        fields.assigned_to_name = currentUserName;
+        fields._assigned_to_self = true;
+        fields._assigned_to_user_id = userId;
+      } else if (!['none', 'unassigned', 'null'].includes(lowerName)) {
+        fields.assigned_to_name = trimmedName;
+      }
+    }
+
+    if (type === 'delete' && !fields.title && Array.isArray(tasks)) {
+      const matched = tasks.find((t) => Number(t.task_id) === taskId);
+      if (matched?.title) fields.title = matched.title;
+    }
+
+    const defaultPreview =
+      type === 'create'
+        ? `Create task '${fields.title || 'New Task'}'${fields.due_date ? ` (due ${fields.due_date})` : ''}`
+        : type === 'delete'
+        ? `Delete task #${taskId}${fields.title ? ` '${fields.title}'` : ''}`
+        : `Update task #${taskId}${fields.title ? ` '${fields.title}'` : ''}`;
+
+    return {
+      action: true,
+      type,
+      task_id: taskId,
+      fields,
+      preview: actionData.preview || defaultPreview,
+    };
+  };
+
+  // 1. Try balanced JSON object extraction
+  const jsonCandidates = extractJsonObjects(rawText);
+  for (const candidate of jsonCandidates) {
+    try {
+      const parsed = JSON.parse(candidate.replace(/,\s*([}\]])/g, '$1'));
+      const normalized = normalizeActionObject(parsed);
+      if (normalized) return normalized;
     } catch (_) {}
   }
 
@@ -274,7 +471,7 @@ const parseActionFromResponse = (rawText, currentUserName, userId) => {
     }
 
     if (fnName.includes('meeting') || kwargs.action === 'schedule_meeting') {
-      return {
+      return normalizeActionObject({
         action: true,
         type: 'schedule_meeting',
         meeting_data: {
@@ -282,30 +479,32 @@ const parseActionFromResponse = (rawText, currentUserName, userId) => {
           scheduled_start_time: kwargs.due_date || kwargs.scheduled_start_time || kwargs.start_time || null,
           mode: kwargs.mode || 'video',
         },
-        preview: `Schedule meeting '${kwargs.title || 'Meeting'}' for ${kwargs.due_date || kwargs.scheduled_start_time || 'scheduled time'}`
-      };
+      });
+    }
+
+    if (fnName.includes('delete') || kwargs.action === 'delete') {
+      return normalizeActionObject({
+        action: true,
+        type: 'delete',
+        task_id: kwargs.task_id,
+        fields: { title: kwargs.title },
+      });
     }
 
     if (fnName.includes('task') || kwargs.title || kwargs.action) {
-      const assignedName = kwargs.assigned_to_name || currentUserName;
-      const isSelf = assignedName.toLowerCase() === 'me' || assignedName.toLowerCase() === currentUserName.toLowerCase();
-
-      return {
+      return normalizeActionObject({
         action: true,
-        type: kwargs.action || 'create',
-        task_id: kwargs.task_id ? Number(kwargs.task_id) : null,
+        type: kwargs.action || (fnName.includes('update') ? 'update' : 'create'),
+        task_id: kwargs.task_id,
         fields: {
           title: kwargs.title || 'New Task',
-          description: kwargs.description || null,
-          priority: ['low', 'medium', 'high'].includes(kwargs.priority) ? kwargs.priority : 'medium',
-          status: ['pending', 'in_progress', 'completed'].includes(kwargs.status) ? kwargs.status : 'pending',
-          due_date: kwargs.due_date || null,
-          assigned_to_name: assignedName,
-          _assigned_to_self: isSelf,
-          _assigned_to_user_id: isSelf ? userId : undefined,
+          description: kwargs.description,
+          priority: kwargs.priority,
+          status: kwargs.status,
+          due_date: kwargs.due_date,
+          assigned_to_name: kwargs.assigned_to_name || currentUserName,
         },
-        preview: `Create task '${kwargs.title || 'New Task'}' with deadline ${kwargs.due_date || 'none'}`
-      };
+      });
     }
   }
 
@@ -342,29 +541,43 @@ const askTaskAI = async (req, res) => {
 
     const formattedTasks = formatTasksForPrompt(tasks, currentUserName);
 
+    const knownMembers = Array.from(
+      new Set(
+        [
+          currentUserName,
+          ...tasks.map((t) => t.assigned_to_name),
+          ...tasks.map((t) => t.created_by_name),
+        ].filter(Boolean)
+      )
+    );
+
     const nowIso = new Date().toISOString();
     const nowFriendly = new Date().toLocaleString("en-US", { timeZone: "Asia/Kolkata", dateStyle: "full", timeStyle: "short" });
 
     const systemPrompt = `You are an expert AI project, task management, and calendar assistant in Syncora. The current user is "${currentUserName}".
 CURRENT DATE & TIME: ${nowFriendly} (${nowIso}).
+KNOWN WORKSPACE MEMBERS: ${knownMembers.join(', ')}.
 
 CRITICAL RULES:
 1. NEVER output Markdown/ASCII tables (pipes like |---|).
-2. For task listings, use concise bullet points with bold titles and clean badges in parentheses:
-   Example:
+2. For read-only task listings/questions, use concise bullet points with bold titles:
    • **[#60004] db migrate** (High Priority • Pending • Overdue) — Assigned to Pranit Gupta | "migrate to tidb"
-3. DO NOT repeat tasks in a separate "Summary" section if you have already listed them.
-4. CONVERSATIONAL CLARIFICATION & SLOT FILLING:
-   - If the user wants to schedule a meeting or event but did NOT provide a date/time (e.g. "Schedule a meeting with Aman"), ask them directly and warmly: "Sure! What date and time would you like to schedule the meeting for?"
-   - Do NOT force the user to type everything at once; assist them naturally.
-5. WRITE ACTIONS:
-   When enough details are provided to execute an action, respond ONLY with the JSON action block:
-   - For Tasks:
-     {"action":true,"type":"create"|"update","task_id":null|number,"fields":{"title":"...","description":"...","priority":"low"|"medium"|"high","status":"pending"|"in_progress"|"completed","due_date":"YYYY-MM-DD HH:mm:ss"|null,"assigned_to_name":"..."},"preview":"Create task '...' with deadline [date/time]"}
-   - For Meetings:
+3. DO NOT repeat tasks in a separate "Summary" section if you already listed them.
+4. CONVERSATIONAL CLARIFICATION:
+   - If the user wants to schedule a meeting without a date/time, ask directly: "Sure! What date and time would you like to schedule the meeting for?"
+   - If the user asks to update or delete a task that does NOT exist in Workspace Tasks, tell them clearly which matching tasks exist instead of guessing a fake task_id.
+5. WRITE ACTIONS (CREATE / UPDATE / DELETE / SCHEDULE):
+   Whenever the user asks to create, edit/update, mark status, assign, delete/remove a task, or schedule a meeting, respond ONLY with a single valid JSON object (no markdown fences, no extra prose):
+   - Create Task:
+     {"action":true,"type":"create","task_id":null,"fields":{"title":"...","description":"...","priority":"low"|"medium"|"high","status":"pending"|"in_progress"|"completed","due_date":"YYYY-MM-DD"|null,"assigned_to_name":"..."},"preview":"Create task '...'"}
+   - Update Task (match exact task_id from Workspace Tasks):
+     {"action":true,"type":"update","task_id":123,"fields":{"title":"...","priority":"...","status":"...","due_date":"YYYY-MM-DD"|null,"assigned_to_name":"..."},"preview":"Update task #123"}
+   - Delete Task (match exact task_id from Workspace Tasks):
+     {"action":true,"type":"delete","task_id":123,"fields":{"title":"..."},"preview":"Delete task #123 '...'"}
+   - Schedule Meeting:
      {"action":true,"type":"schedule_meeting","meeting_data":{"title":"...","scheduled_start_time":"YYYY-MM-DD HH:mm:ss","mode":"video"|"voice"},"preview":"Schedule meeting '...' for [Date/Time] with Google Calendar sync"}
-   (Calculate exact YYYY-MM-DD HH:mm:ss based on CURRENT DATE & TIME for phrases like "tomorrow 4pm", "next Monday", "kal 3 baje", etc.)
-6. Output ONLY the clean final response. Never output internal thoughts, chain-of-thought, or meta reasoning.`;
+   (Resolve relative dates like "today", "tomorrow", "kal", "next Monday" using CURRENT DATE & TIME.)
+6. Output ONLY the clean final response. Never output internal thoughts or reasoning steps.`;
 
     const userPrompt = `Workspace Tasks:
 ${formattedTasks}
@@ -373,14 +586,14 @@ User Request: "${question}"`;
 
     let rawAnswer = '';
     try {
-      rawAnswer = await executeLLMCall(systemPrompt, userPrompt, question, { max_tokens: 1024, temperature: 0.2 });
+      rawAnswer = await executeLLMCall(systemPrompt, userPrompt, question, { max_tokens: 1024, temperature: 0.1 });
     } catch (err) {
       console.error('LLM Call Error (Task AI):', err.message);
       return res.status(500).json({ success: false, message: 'Failed to communicate with AI provider' });
     }
 
     // 1. Try to detect an action block (JSON or tool_call) before stripping tags
-    const actionData = parseActionFromResponse(rawAnswer, currentUserName, userId);
+    const actionData = parseActionFromResponse(rawAnswer, currentUserName, userId, tasks);
     if (actionData) {
       return res.json({
         success: true,
@@ -390,9 +603,7 @@ User Request: "${question}"`;
     }
 
     // 2. Strip thinking tags and tool call markers
-    rawAnswer = stripThinking(rawAnswer, question);
-
-    let answer = rawAnswer.replace(/\{[\s\S]*\}/g, '').trim() || rawAnswer;
+    let answer = stripThinking(rawAnswer, question);
     if (!answer) {
       // Find the user's pending tasks to offer contextual guidance
       const myPending = tasks.filter(t => t.status === 'pending' && (!t.assigned_to || t.assigned_to === userId));

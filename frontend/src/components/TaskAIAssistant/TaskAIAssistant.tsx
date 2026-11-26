@@ -1,7 +1,7 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Send, X, AlertCircle, Loader2, CheckSquare, CheckCircle2, GripHorizontal, RotateCcw } from 'lucide-react';
+import { Send, X, AlertCircle, Loader2, CheckSquare, CheckCircle2, GripHorizontal, RotateCcw, Trash2 } from 'lucide-react';
 import { askTaskAI, type TaskAIAction } from '../../api/ai';
-import { createTask, updateTask, updateTaskStatus, getTasks } from '../../api/tasks';
+import { createTask, updateTask, updateTaskStatus, deleteTask, getTasks } from '../../api/tasks';
 import { createMeeting } from '../../api/meetings';
 import { useAuth } from '../../context/AuthContext';
 import { useWorkspace } from '../../context/WorkspaceContext';
@@ -221,13 +221,49 @@ const TaskAIAssistant: React.FC<TaskAIAssistantProps> = ({ onTasksChanged }) => 
           { role: 'assistant', content: data.message || 'Unable to get a response.', isError: true },
         ]);
       }
-    } catch {
+    } catch (err: any) {
+      const serverMsg = err?.response?.data?.message;
       setMessages((prev) => [
         ...prev,
-        { role: 'assistant', content: 'AI service temporarily unavailable. Please try again.', isError: true },
+        { role: 'assistant', content: serverMsg || 'AI service temporarily unavailable. Please try again.', isError: true },
       ]);
     } finally {
       setIsLoading(false);
+    }
+  };
+
+  const resolveMemberIdByName = async (workspaceId: number, rawName: string): Promise<number | undefined> => {
+    try {
+      const { data: membersData } = await getWorkspaceMembers(workspaceId);
+      const members: any[] = membersData?.members || [];
+      const q = rawName.trim().toLowerCase();
+      const exact = members.find((m) => m.name?.toLowerCase() === q);
+      if (exact) return exact.user_id;
+      const startsWith = members.find((m) => m.name?.toLowerCase().startsWith(q));
+      if (startsWith) return startsWith.user_id;
+      const includes = members.find(
+        (m) => m.name?.toLowerCase().includes(q) || q.includes((m.name || '').toLowerCase())
+      );
+      return includes?.user_id;
+    } catch {
+      return undefined;
+    }
+  };
+
+  const resolveTaskIdByTitle = async (workspaceId: number, title?: string): Promise<number | null> => {
+    if (!title) return null;
+    try {
+      const { data } = await getTasks(workspaceId);
+      const list = data?.tasks || [];
+      const q = title.trim().toLowerCase();
+      const exact = list.find((t) => t.title.trim().toLowerCase() === q);
+      if (exact) return exact.task_id;
+      const partial = list.find(
+        (t) => t.title.toLowerCase().includes(q) || q.includes(t.title.toLowerCase())
+      );
+      return partial ? partial.task_id : null;
+    } catch {
+      return null;
     }
   };
 
@@ -239,60 +275,61 @@ const TaskAIAssistant: React.FC<TaskAIAssistantProps> = ({ onTasksChanged }) => 
     setConfirmingIdx(msgIdx);
 
     try {
+      const fields = action.fields || {};
+
       if (action.type === 'create') {
-        // Resolve assigned_to from name if possible
-        let assignedToId: number | undefined;
-        if (action.fields._assigned_to_user_id) {
-          assignedToId = action.fields._assigned_to_user_id;
-        } else if (action.fields.assigned_to_name) {
-          // Try to resolve by name from members
-          try {
-            const { data: membersData } = await getWorkspaceMembers(activeWorkspace.workspace_id);
-            const found = membersData.members.find(
-              (m: any) => m.name.toLowerCase() === action.fields.assigned_to_name!.toLowerCase()
-            );
-            if (found) assignedToId = found.user_id;
-          } catch {}
+        let assignedToId: number | undefined = fields._assigned_to_user_id;
+        if (!assignedToId && fields.assigned_to_name) {
+          assignedToId = await resolveMemberIdByName(activeWorkspace.workspace_id, fields.assigned_to_name);
         }
 
         await createTask({
           workspace_id: activeWorkspace.workspace_id,
-          title: action.fields.title || 'New Task',
-          description: action.fields.description,
-          priority: action.fields.priority,
+          title: fields.title || 'New Task',
+          description: fields.description,
+          priority: fields.priority,
           assigned_to: assignedToId,
-          status: action.fields.status,
-          due_date: action.fields.due_date || undefined,
+          status: fields.status,
+          due_date: fields.due_date || undefined,
         });
-      } else if (action.type === 'update' && action.task_id) {
-        // Resolve assigned_to if needed
-        let assignedToId: number | null | undefined = undefined;
-        if (action.fields._assigned_to_user_id) {
-          assignedToId = action.fields._assigned_to_user_id;
-        } else if (action.fields.assigned_to_name) {
-          try {
-            const { data: membersData } = await getWorkspaceMembers(activeWorkspace.workspace_id);
-            const found = membersData.members.find(
-              (m: any) => m.name.toLowerCase() === action.fields.assigned_to_name!.toLowerCase()
-            );
-            if (found) assignedToId = found.user_id;
-          } catch {}
+      } else if (action.type === 'update') {
+        const targetTaskId = action.task_id || (await resolveTaskIdByTitle(activeWorkspace.workspace_id, fields.title));
+        if (!targetTaskId) {
+          throw new Error('Could not find matching task to update.');
+        }
+
+        let assignedToId: number | null | undefined = fields._assigned_to_user_id;
+        if (assignedToId === undefined && fields.assigned_to_name) {
+          assignedToId = await resolveMemberIdByName(activeWorkspace.workspace_id, fields.assigned_to_name);
         }
 
         const updatePayload: any = {};
-        if (action.fields.title !== undefined) updatePayload.title = action.fields.title;
-        if (action.fields.description !== undefined) updatePayload.description = action.fields.description;
-        if (action.fields.priority !== undefined) updatePayload.priority = action.fields.priority;
-        if (action.fields.status !== undefined) updatePayload.status = action.fields.status;
-        if (action.fields.due_date !== undefined) updatePayload.due_date = action.fields.due_date;
+        if (fields.title !== undefined) updatePayload.title = fields.title;
+        if (fields.description !== undefined) updatePayload.description = fields.description;
+        if (fields.priority !== undefined) updatePayload.priority = fields.priority;
+        if (fields.status !== undefined) updatePayload.status = fields.status;
+        if (fields.due_date !== undefined) updatePayload.due_date = fields.due_date;
         if (assignedToId !== undefined) updatePayload.assigned_to = assignedToId;
 
-        if (action.fields.status && !action.fields.title && !action.fields.priority && !action.fields.due_date) {
-          // status-only — use the lightweight status endpoint
-          await updateTaskStatus(action.task_id, action.fields.status);
+        const isStatusOnly =
+          Boolean(fields.status) &&
+          fields.title === undefined &&
+          fields.description === undefined &&
+          fields.priority === undefined &&
+          fields.due_date === undefined &&
+          assignedToId === undefined;
+
+        if (isStatusOnly) {
+          await updateTaskStatus(targetTaskId, fields.status!);
         } else {
-          await updateTask(action.task_id, updatePayload);
+          await updateTask(targetTaskId, updatePayload);
         }
+      } else if (action.type === 'delete') {
+        const targetTaskId = action.task_id || (await resolveTaskIdByTitle(activeWorkspace.workspace_id, fields.title));
+        if (!targetTaskId) {
+          throw new Error('Could not find matching task to delete.');
+        }
+        await deleteTask(targetTaskId);
       } else if (action.type === 'schedule_meeting') {
         await createMeeting({
           workspace_id: activeWorkspace.workspace_id,
@@ -317,7 +354,7 @@ const TaskAIAssistant: React.FC<TaskAIAssistantProps> = ({ onTasksChanged }) => 
             ? {
                 ...m,
                 actionStatus: 'cancelled',
-                content: `❌ Failed: ${err?.response?.data?.message || 'Could not complete action.'}`,
+                content: `❌ Failed: ${err?.response?.data?.message || err?.message || 'Could not complete action.'}`,
                 isError: true,
               }
             : m
@@ -423,12 +460,14 @@ const TaskAIAssistant: React.FC<TaskAIAssistantProps> = ({ onTasksChanged }) => 
 
                 {/* Action preview card */}
                 {msg.action && msg.actionStatus === 'pending' && (
-                  <div className="task-ai-action-card">
-                    <div className="task-ai-action-label">
-                      <CheckSquare size={13} />
+                  <div className={`task-ai-action-card ${msg.action.type === 'delete' ? 'danger' : ''}`}>
+                    <div className={`task-ai-action-label ${msg.action.type === 'delete' ? 'danger' : ''}`}>
+                      {msg.action.type === 'delete' ? <Trash2 size={13} /> : <CheckSquare size={13} />}
                       <span>
                         {msg.action.type === 'create'
                           ? 'Create Task'
+                          : msg.action.type === 'delete'
+                          ? `Delete Task #${msg.action.task_id}`
                           : msg.action.type === 'schedule_meeting'
                           ? 'Schedule Meeting'
                           : `Update Task #${msg.action.task_id}`}
@@ -449,19 +488,19 @@ const TaskAIAssistant: React.FC<TaskAIAssistantProps> = ({ onTasksChanged }) => 
                         </>
                       ) : (
                         <>
-                          {msg.action.fields.title && (
+                          {msg.action.fields?.title && (
                             <div><span>Title:</span> {msg.action.fields.title}</div>
                           )}
-                          {msg.action.fields.priority && (
+                          {msg.action.fields?.priority && (
                             <div><span>Priority:</span> {msg.action.fields.priority}</div>
                           )}
-                          {msg.action.fields.due_date && (
+                          {msg.action.fields?.due_date && (
                             <div><span>Due Date:</span> 📅 {msg.action.fields.due_date} (Google Calendar)</div>
                           )}
-                          {msg.action.fields.status && (
+                          {msg.action.fields?.status && (
                             <div><span>Status:</span> {msg.action.fields.status.replace('_', ' ')}</div>
                           )}
-                          {msg.action.fields.assigned_to_name && (
+                          {msg.action.fields?.assigned_to_name && (
                             <div><span>Assignee:</span> {msg.action.fields.assigned_to_name}</div>
                           )}
                         </>
@@ -476,12 +515,14 @@ const TaskAIAssistant: React.FC<TaskAIAssistantProps> = ({ onTasksChanged }) => 
                         Cancel
                       </button>
                       <button
-                        className="btn btn-sm btn-primary"
+                        className={`btn btn-sm ${msg.action.type === 'delete' ? 'btn-danger' : 'btn-primary'}`}
                         onClick={() => handleConfirmAction(i, msg.action!)}
                         disabled={confirmingIdx === i}
                       >
                         {confirmingIdx === i ? (
                           <><Loader2 size={12} className="spin" /> Applying…</>
+                        ) : msg.action.type === 'delete' ? (
+                          <><Trash2 size={12} /> Confirm Delete</>
                         ) : (
                           <><CheckCircle2 size={12} /> Confirm</>
                         )}

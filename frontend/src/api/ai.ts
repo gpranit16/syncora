@@ -31,7 +31,7 @@ export interface TaskAIActionFields {
 
 export interface TaskAIAction {
   action: true;
-  type: 'create' | 'update' | 'schedule_meeting';
+  type: 'create' | 'update' | 'delete' | 'schedule_meeting';
   task_id: number | null;
   fields: TaskAIActionFields;
   meeting_data?: {

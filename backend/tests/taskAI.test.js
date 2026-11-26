@@ -456,6 +456,65 @@ describe("POST /api/ai/ask-tasks – write action detection", () => {
     expect(res.body.action.task_id).toBe(5);
     expect(res.body.action.fields.status).toBe("in_progress");
   });
+
+  it("detects a delete action by title even without numeric task_id", async () => {
+    queueQueries(
+      rows([{ member_id: 1 }]),
+      rows(sampleTasks),
+      rows([{ name: "Alice" }])
+    );
+
+    const actionJSON = JSON.stringify({
+      action: true,
+      type: "delete",
+      task_id: null,
+      fields: { title: "Deploy server" },
+      preview: "Delete task #5 'Deploy server'",
+    });
+    mockNvidiaSuccess(actionJSON);
+
+    const res = await request(app)
+      .post("/api/ai/ask-tasks")
+      .set("Authorization", `Bearer ${token}`)
+      .send({ question: "Delete the Deploy server task", workspace_id: 1 });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.body.success).toBe(true);
+    expect(res.body.action).toBeDefined();
+    expect(res.body.action.type).toBe("delete");
+    expect(res.body.action.task_id).toBe(5);
+    expect(res.body.action.fields.title).toBe("Deploy server");
+  });
+
+  it("normalizes flat action JSON, #id strings, status synonyms, and YYYY-MM-DD due dates", async () => {
+    queueQueries(
+      rows([{ member_id: 1 }]),
+      rows(sampleTasks),
+      rows([{ name: "Alice" }])
+    );
+
+    const flatActionJSON = JSON.stringify({
+      action: true,
+      type: "update",
+      task_id: "#5",
+      status: "done",
+      priority: "urgent",
+      due_date: "2026-11-28 16:00:00",
+    });
+    mockNvidiaSuccess("```json\n" + flatActionJSON + "\n```");
+
+    const res = await request(app)
+      .post("/api/ai/ask-tasks")
+      .set("Authorization", `Bearer ${token}`)
+      .send({ question: "Mark task #5 done by Nov 28", workspace_id: 1 });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.body.action.type).toBe("update");
+    expect(res.body.action.task_id).toBe(5);
+    expect(res.body.action.fields.status).toBe("completed");
+    expect(res.body.action.fields.priority).toBe("high");
+    expect(res.body.action.fields.due_date).toBe("2026-11-28");
+  });
 });
 
 // ─── Regression: existing Channel/DM AI ──────────────────────────────────────

@@ -41,16 +41,17 @@ const getProviderConfig = () => {
 
   if (isOR) {
     const envModel = process.env.OPENROUTER_MODEL || process.env.NVIDIA_MODEL;
-    // Avoid pinning the tiny 2.6B model as sole primary; prefer fast accurate models + openrouter/free router
+    // Avoid pinning the tiny 2.6B model as sole primary; prefer live verified free models + openrouter/free router
     const preferredEnvModel =
       envModel && envModel !== 'liquid/lfm-2.5-2.6b:free' ? envModel : null;
 
     const list = [
-      preferredEnvModel,
-      'meta-llama/llama-3.3-70b-instruct:free',
-      'mistralai/mistral-small-24b-instruct-2501:free',
-      'google/gemma-3-27b-it:free',
+      'inclusionai/ling-3.2-flash:free',
+      'baidu/ernie-5.5-flash-preview:free',
       'openrouter/free',
+      preferredEnvModel,
+      'google/gemma-4-26b-a4b-it:free',
+      'nvidia/nemotron-3.5-lightning:free',
     ].filter(Boolean);
 
     return {

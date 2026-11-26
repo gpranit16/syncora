@@ -11,6 +11,10 @@
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
 }
 
+.task-ai-action-card.danger {
+  border-color: rgba(239, 68, 68, 0.45);
+}
+
 .task-ai-action-label {
   display: flex;
   align-items: center;
@@ -20,6 +24,10 @@
   color: #34d399;
   text-transform: uppercase;
   letter-spacing: 0.5px;
+}
+
+.task-ai-action-label.danger {
+  color: #f87171;
 }
 
 .task-ai-action-fields {
