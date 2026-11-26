@@ -17,33 +17,9 @@ import {
   emitMeetingToggleScreenShareLock,
 } from '../socket/socketManager';
 import { Meeting, getMeetingByCode } from '../api/meetings';
+import { getCachedRtcConfig, getRtcConfig, preloadRtcConfig } from '../utils/rtcConfig';
 
-const ICE_SERVERS: RTCConfiguration = {
-  iceServers: [
-    { urls: 'stun:stun.l.google.com:19302' },
-    { urls: 'stun:stun1.l.google.com:19302' },
-    { urls: 'stun:stun2.l.google.com:19302' },
-    { urls: 'stun:stun3.l.google.com:19302' },
-    { urls: 'stun:stun4.l.google.com:19302' },
-    { urls: 'stun:global.stun.twilio.com:3478' },
-    {
-      urls: 'turn:openrelay.metered.ca:80',
-      username: 'openrelay',
-      credential: 'openrelay',
-    },
-    {
-      urls: 'turn:openrelay.metered.ca:443',
-      username: 'openrelay',
-      credential: 'openrelay',
-    },
-    {
-      urls: 'turn:openrelay.metered.ca:443?transport=tcp',
-      username: 'openrelay',
-      credential: 'openrelay',
-    },
-  ],
-  iceCandidatePoolSize: 10,
-};
+// ICE configuration is dynamically hydrated from /api/meetings/ice-servers via rtcConfig.ts
 
 export interface MeetingParticipantPeer {
   socketId: string;
@@ -286,13 +262,20 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
   }, []);
 
+  // Preload dynamic TURN/STUN ICE configuration once authenticated
+  useEffect(() => {
+    if (user?.user_id) {
+      preloadRtcConfig();
+    }
+  }, [user?.user_id]);
+
   // Create a peer connection for a remote participant
   const createPeerConnection = useCallback((remoteSocketId: string, currentLocalStream: MediaStream | null, isOfferer = false): RTCPeerConnection => {
     if (peerConnectionsRef.current.has(remoteSocketId)) {
       return peerConnectionsRef.current.get(remoteSocketId)!;
     }
 
-    const pc = new RTCPeerConnection(ICE_SERVERS);
+    const pc = new RTCPeerConnection(getCachedRtcConfig());
     peerConnectionsRef.current.set(remoteSocketId, pc);
 
     const activeStream = currentLocalStream || localStreamRef.current;
@@ -495,6 +478,9 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setErrorMessage('Could not access microphone or camera. Please check permissions.');
       return;
     }
+
+    // Ensure dynamic TURN/STUN ICE servers are warm before mesh signaling starts
+    await getRtcConfig();
 
     // Join via Socket
     emitMeetingJoin({

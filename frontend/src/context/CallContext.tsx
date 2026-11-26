@@ -11,6 +11,7 @@ import {
 
 import { soundManager } from '../utils/soundManager';
 import { browserNotification } from '../utils/browserNotification';
+import { getCachedRtcConfig, getRtcConfig, preloadRtcConfig } from '../utils/rtcConfig';
 
 export type CallType = 'voice' | 'video';
 export type CallState = 'idle' | 'calling' | 'ringing' | 'connecting' | 'connected' | 'reconnecting' | 'ended';
@@ -49,32 +50,7 @@ interface CallContextType {
   toggleVideo: () => void;
 }
 
-const RTC_CONFIG: RTCConfiguration = {
-  iceServers: [
-    { urls: 'stun:stun.l.google.com:19302' },
-    { urls: 'stun:stun1.l.google.com:19302' },
-    { urls: 'stun:stun2.l.google.com:19302' },
-    { urls: 'stun:stun3.l.google.com:19302' },
-    { urls: 'stun:stun4.l.google.com:19302' },
-    { urls: 'stun:global.stun.twilio.com:3478' },
-    {
-      urls: 'turn:openrelay.metered.ca:80',
-      username: 'openrelay',
-      credential: 'openrelay',
-    },
-    {
-      urls: 'turn:openrelay.metered.ca:443',
-      username: 'openrelay',
-      credential: 'openrelay',
-    },
-    {
-      urls: 'turn:openrelay.metered.ca:443?transport=tcp',
-      username: 'openrelay',
-      credential: 'openrelay',
-    },
-  ],
-  iceCandidatePoolSize: 10,
-};
+// ICE configuration is dynamically hydrated from /api/meetings/ice-servers via rtcConfig.ts
 
 const CallContext = createContext<CallContextType | undefined>(undefined);
 
@@ -324,14 +300,21 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
   };
 
+  // Preload dynamic TURN/STUN ICE configuration once authenticated
+  useEffect(() => {
+    if (user?.user_id) {
+      preloadRtcConfig();
+    }
+  }, [user?.user_id]);
+
   // Initialize RTCPeerConnection
   const createPeerConnection = useCallback(
-    (targetUserId: number): RTCPeerConnection => {
+    (targetUserId: number, rtcConfigOverride?: RTCConfiguration): RTCPeerConnection => {
       if (pcRef.current) {
         pcRef.current.close();
       }
 
-      const pc = new RTCPeerConnection(RTC_CONFIG);
+      const pc = new RTCPeerConnection(rtcConfigOverride || getCachedRtcConfig());
       pcRef.current = pc;
       const remoteStreamAccumulator = new MediaStream();
 
@@ -772,8 +755,9 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
       localStreamRef.current = stream;
       isAcquiringMediaRef.current = false;
 
-      // 2. Initialize WebRTC peer
-      const pc = createPeerConnection(targetUser.user_id);
+      // 2. Initialize WebRTC peer with live TURN/STUN config
+      const rtcConfig = await getRtcConfig();
+      const pc = createPeerConnection(targetUser.user_id, rtcConfig);
       stream.getTracks().forEach((track) => {
         pc.addTrack(track, stream);
       });
@@ -849,7 +833,8 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
       localStreamRef.current = stream;
       isAcquiringMediaRef.current = false;
 
-      const pc = createPeerConnection(incomingCall.caller.user_id);
+      const rtcConfig = await getRtcConfig();
+      const pc = createPeerConnection(incomingCall.caller.user_id, rtcConfig);
       stream.getTracks().forEach((track) => {
         pc.addTrack(track, stream);
       });

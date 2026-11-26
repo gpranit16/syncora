@@ -605,6 +605,71 @@ const checkDeepgramDiagnostic = async (req, res) => {
   }
 };
 
+let cachedMeteredIceServers = null;
+let cachedMeteredExpiresAt = 0;
+
+/**
+ * GET /api/meetings/ice-servers
+ * Returns public STUN servers plus env-configured TURN relay servers
+ * (supports TURN_URLS/TURN_USERNAME/TURN_CREDENTIAL or Metered API key).
+ */
+const getIceServers = async (req, res) => {
+  const iceServers = [
+    { urls: "stun:stun.l.google.com:19302" },
+    { urls: "stun:stun1.l.google.com:19302" },
+    { urls: "stun:global.stun.twilio.com:3478" },
+    { urls: "stun:stun.relay.metered.ca:80" },
+  ];
+
+  const turnUrlsRaw = (process.env.TURN_URLS || "").trim();
+  const turnUsername = (process.env.TURN_USERNAME || "").trim();
+  const turnCredential = (process.env.TURN_CREDENTIAL || "").trim();
+
+  if (turnUrlsRaw && turnUsername && turnCredential) {
+    const urls = turnUrlsRaw
+      .split(",")
+      .map((u) => u.trim())
+      .filter(Boolean);
+    for (const url of urls) {
+      iceServers.push({
+        urls: url,
+        username: turnUsername,
+        credential: turnCredential,
+      });
+    }
+  }
+
+  const meteredDomain = (process.env.METERED_DOMAIN || "").trim();
+  const meteredApiKey = (process.env.METERED_API_KEY || "").trim();
+
+  if (meteredDomain && meteredApiKey) {
+    if (cachedMeteredIceServers && Date.now() < cachedMeteredExpiresAt) {
+      return res.status(200).json({ success: true, iceServers: [...iceServers, ...cachedMeteredIceServers] });
+    }
+    try {
+      const controller = new AbortController();
+      const tid = setTimeout(() => controller.abort(), 3000);
+      const response = await fetch(
+        `https://${meteredDomain}/api/v1/turn/credentials?apiKey=${encodeURIComponent(meteredApiKey)}`,
+        { signal: controller.signal }
+      );
+      clearTimeout(tid);
+      if (response.ok) {
+        const dynamicServers = await response.json();
+        if (Array.isArray(dynamicServers)) {
+          cachedMeteredIceServers = dynamicServers.filter((s) => s && s.urls && String(s.urls).startsWith("turn"));
+          cachedMeteredExpiresAt = Date.now() + 60 * 60 * 1000;
+          return res.status(200).json({ success: true, iceServers: [...iceServers, ...cachedMeteredIceServers] });
+        }
+      }
+    } catch (err) {
+      console.warn("[ICE] Metered API fetch note:", err.message);
+    }
+  }
+
+  return res.status(200).json({ success: true, iceServers });
+};
+
 module.exports = {
   createMeeting,
   getActiveMeetingByChannel,
@@ -613,4 +678,5 @@ module.exports = {
   inviteToMeeting,
   generateMeetingCode,
   checkDeepgramDiagnostic,
+  getIceServers,
 };
