@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { createMeeting } from '../../api/meetings';
-import { Mic, Video, X, Sparkles, Loader2, Calendar, Clock, CheckCircle2 } from 'lucide-react';
+import { Mic, Video, X, Sparkles, Loader2, Calendar, CheckCircle2, Globe } from 'lucide-react';
 import './MeetingModal.css';
 
 interface StartMeetingModalProps {
@@ -22,6 +22,7 @@ export const StartMeetingModal: React.FC<StartMeetingModalProps> = ({
   const navigate = useNavigate();
   const [title, setTitle] = useState(channelName ? `#${channelName} Meeting` : 'Quick Team Sync');
   const [mode, setMode] = useState<'video' | 'voice'>('video');
+  const [allowGuests, setAllowGuests] = useState(true);
   const [isScheduled, setIsScheduled] = useState(false);
   const [scheduledDateTime, setScheduledDateTime] = useState('');
   const [scheduledSuccess, setScheduledSuccess] = useState<string | null>(null);
@@ -50,6 +51,7 @@ export const StartMeetingModal: React.FC<StartMeetingModalProps> = ({
         channel_id: channelId || null,
         title: title.trim(),
         mode,
+        allow_guests: allowGuests,
         scheduled_start_time: scheduledIso,
       });
 
@@ -150,6 +152,31 @@ export const StartMeetingModal: React.FC<StartMeetingModalProps> = ({
                     <span className="mode-desc">Audio-only with avatar grid</span>
                   </div>
                 </button>
+              </div>
+            </div>
+
+            {/* Allow joining without an account toggle (default ON) */}
+            <div className="meeting-form-group" style={{ background: 'rgba(255, 255, 255, 0.03)', padding: '12px 14px', borderRadius: 10, border: '1px solid rgba(255, 255, 255, 0.06)' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                  <Globe size={16} style={{ color: allowGuests ? '#10b981' : '#9ca3af', flexShrink: 0 }} />
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                    <span style={{ fontSize: '0.85rem', fontWeight: 500, color: '#f3f4f6' }}>Allow joining without an account</span>
+                    <span style={{ fontSize: '0.73rem', color: '#9ca3af' }}>
+                      {allowGuests
+                        ? 'Anyone with the invite link or meeting code can join as a guest'
+                        : 'Only signed-in members of this workspace can join'}
+                    </span>
+                  </div>
+                </div>
+                <label className="calendar-switch" style={{ width: 34, height: 20, flexShrink: 0 }}>
+                  <input
+                    type="checkbox"
+                    checked={allowGuests}
+                    onChange={(e) => setAllowGuests(e.target.checked)}
+                  />
+                  <span className="calendar-slider" />
+                </label>
               </div>
             </div>
 

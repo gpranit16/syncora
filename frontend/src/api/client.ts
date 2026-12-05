@@ -7,6 +7,11 @@ const client = axios.create({
   headers: { 'Content-Type': 'application/json' },
 });
 
+const publicClient = axios.create({
+  baseURL: `${API_BASE}/api`,
+  headers: { 'Content-Type': 'application/json' },
+});
+
 client.interceptors.request.use((config) => {
   const token = localStorage.getItem('token');
   if (token) {
@@ -37,4 +42,4 @@ client.interceptors.response.use(
 );
 
 export default client;
-export { API_BASE };
+export { API_BASE, publicClient };

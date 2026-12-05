@@ -1659,6 +1659,13 @@
   transform: translateX(16px);
 }
 
+.roster-role-tag.guest,
+.chat-tag-badge.guest {
+  background: rgba(16, 185, 129, 0.16);
+  color: #34d399;
+  border: 1px solid rgba(16, 185, 129, 0.3);
+}
+
 @media (max-width: 900px) {
   .presentation-layout-container {
     flex-direction: column;

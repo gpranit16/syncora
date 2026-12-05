@@ -1,4 +1,5 @@
 const crypto = require("crypto");
+const jwt = require("jsonwebtoken");
 const db = require("../config/db");
 const { activeMeetingRooms, saveRoomTranscript } = require("../sockets/meetingSocket");
 const { prewarmMeetingSummary } = require("./meetingAIController");
@@ -29,6 +30,8 @@ const createMeeting = async (req, res) => {
     const scheduledStartTime = req.body.scheduled_start_time || req.body.scheduledStartTime || req.body.start_time || null;
     const scheduledEndTime = req.body.scheduled_end_time || req.body.scheduledEndTime || req.body.end_time || null;
     const participantEmails = Array.isArray(req.body.participant_emails) ? req.body.participant_emails : [];
+    const rawAllowGuests = req.body.allow_guests !== undefined ? req.body.allow_guests : req.body.allowGuests;
+    const allowGuests = rawAllowGuests === undefined ? true : Boolean(rawAllowGuests);
 
     if (!workspaceId) {
       return res.status(400).json({ success: false, message: "workspace_id is required" });
@@ -76,6 +79,7 @@ const createMeeting = async (req, res) => {
           title: existingM.title,
           mode: existingM.mode,
           meeting_type: existingM.mode,
+          allow_guests: existingM.allow_guests === undefined ? true : Boolean(existingM.allow_guests),
           status: "active",
           created_at: existingM.created_at,
           already_active: true,
@@ -120,9 +124,10 @@ const createMeeting = async (req, res) => {
         mode,
         status,
         scheduled_start_time,
-        scheduled_end_time
-      ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)`,
-      [meetingCode, workspaceId, channelId, userId, meetingTitle, meetingMode, scheduledStartTime, scheduledEndTime]
+        scheduled_end_time,
+        allow_guests
+      ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`,
+      [meetingCode, workspaceId, channelId, userId, meetingTitle, meetingMode, scheduledStartTime, scheduledEndTime, allowGuests ? 1 : 0]
     );
 
     const meetingId = meetingResult.insertId;
@@ -153,6 +158,7 @@ const createMeeting = async (req, res) => {
       title: meetingTitle,
       mode: meetingMode,
       meeting_type: meetingMode,
+      allow_guests: allowGuests,
       status: "active",
       scheduled_start_time: scheduledStartTime,
       scheduled_end_time: scheduledEndTime,
@@ -187,6 +193,7 @@ const createMeeting = async (req, res) => {
           host_id: Number(userId),
           hostId: Number(userId),
           host_name: req.user.name || "Host",
+          allow_guests: allowGuests,
           status: "active",
           created_at: new Date().toISOString(),
         });
@@ -242,6 +249,7 @@ const getActiveMeetingByChannel = async (req, res) => {
         m.title,
         m.mode,
         m.status,
+        m.allow_guests,
         m.created_at,
         (SELECT COUNT(*) FROM meeting_participants mp WHERE mp.meeting_id = m.meeting_id AND mp.status = 'connected') AS participant_count
        FROM meetings m
@@ -299,6 +307,7 @@ const getActiveMeetingByChannel = async (req, res) => {
       hostId: meeting.host_id,
       host_user_id: meeting.host_id,
       meeting_type: meeting.mode,
+      allow_guests: meeting.allow_guests === undefined ? true : Boolean(meeting.allow_guests),
       is_host: Number(meeting.host_id) === Number(userId),
       participant_count: liveParticipants || Number(meeting.participant_count || 0),
     };
@@ -318,7 +327,8 @@ const getActiveMeetingByChannel = async (req, res) => {
 const getMeetingByCode = async (req, res) => {
   try {
     const { meetingCode } = req.params;
-    const userId = req.user.user_id;
+    const isGuestRequest = Boolean(req.isGuestMeeting && req.guest);
+    const userId = req.user ? req.user.user_id : null;
 
     if (!meetingCode) {
       return res.status(400).json({ success: false, message: "Meeting code is required" });
@@ -339,6 +349,7 @@ const getMeetingByCode = async (req, res) => {
         m.title,
         m.mode,
         m.status,
+        m.allow_guests,
         m.created_at,
         m.ended_at
       FROM meetings m
@@ -354,15 +365,37 @@ const getMeetingByCode = async (req, res) => {
     }
 
     const meeting = meetings[0];
+    const activeRoom = activeMeetingRooms ? activeMeetingRooms.get(meetingCode) : null;
+    const allowGuests =
+      activeRoom && typeof activeRoom.allowGuests === "boolean"
+        ? activeRoom.allowGuests
+        : (meeting.allow_guests === undefined ? true : Boolean(meeting.allow_guests));
 
-    // 2. Check if user is a member of the workspace
-    const [membership] = await db.promise().query(
-      "SELECT workspace_id FROM workspace_members WHERE workspace_id = ? AND user_id = ?",
-      [meeting.workspace_id, userId]
-    );
+    if (isGuestRequest) {
+      if (req.guest.meeting_code !== meeting.meeting_code) {
+        return res.status(403).json({ success: false, message: "Guest token does not match this meeting" });
+      }
+      const alreadyInRoom = Boolean(
+        activeRoom &&
+          Array.from(activeRoom.participants.values()).some((p) => p.isGuest && p.guestId === req.guest.guest_id)
+      );
+      if (!allowGuests && !alreadyInRoom) {
+        return res.status(403).json({
+          success: false,
+          requires_auth: true,
+          message: "Guest access has been disabled by the meeting host",
+        });
+      }
+    } else {
+      // 2. Check if user is a member of the workspace
+      const [membership] = await db.promise().query(
+        "SELECT workspace_id FROM workspace_members WHERE workspace_id = ? AND user_id = ?",
+        [meeting.workspace_id, userId]
+      );
 
-    if (membership.length === 0) {
-      return res.status(403).json({ success: false, message: "You are not authorized to join meetings in this workspace" });
+      if (membership.length === 0) {
+        return res.status(403).json({ success: false, message: "You are not authorized to join meetings in this workspace" });
+      }
     }
 
     if (meeting.status === "ended") {
@@ -378,13 +411,15 @@ const getMeetingByCode = async (req, res) => {
       });
     }
 
-    // 3. Fetch active participants
+    // 3. Fetch active participants (supports registered users and guests)
     const [participants] = await db.promise().query(
       `SELECT
         mp.participant_id,
         mp.meeting_id,
         mp.user_id,
-        u.name,
+        mp.guest_id,
+        mp.guest_name,
+        COALESCE(u.name, mp.guest_name, 'Guest') AS name,
         u.email,
         mp.role,
         mp.status,
@@ -392,18 +427,54 @@ const getMeetingByCode = async (req, res) => {
         mp.is_camera_off,
         mp.joined_at
       FROM meeting_participants mp
-      INNER JOIN users u ON mp.user_id = u.user_id
+      LEFT JOIN users u ON mp.user_id = u.user_id
       WHERE mp.meeting_id = ? AND mp.status = 'connected'`,
       [meeting.meeting_id]
     );
 
-    const meetingPayload = {
-      ...meeting,
-      host_user_id: Number(meeting.host_id),
-      meeting_type: meeting.mode,
-      is_host: Number(meeting.host_id) === Number(userId),
-      participants,
-    };
+    const normalizedParticipants = isGuestRequest
+      ? participants.map((p) => ({
+          participant_id: p.participant_id,
+          meeting_id: p.meeting_id,
+          user_id: p.user_id,
+          guest_id: p.guest_id || null,
+          is_guest: !p.user_id,
+          name: p.name || p.user_name || p.guest_name || "Participant",
+          role: p.role,
+          status: p.status,
+          is_muted: p.is_muted,
+          is_camera_off: p.is_camera_off,
+          joined_at: p.joined_at,
+        }))
+      : participants.map((p) => ({
+          ...p,
+          is_guest: !p.user_id,
+          name: p.name || p.user_name || p.guest_name || "User",
+        }));
+
+    const meetingPayload = isGuestRequest
+      ? {
+          meeting_id: meeting.meeting_id,
+          meeting_code: meeting.meeting_code,
+          title: meeting.title,
+          mode: meeting.mode,
+          meeting_type: meeting.mode,
+          status: meeting.status,
+          host_name: meeting.host_name,
+          allow_guests: allowGuests,
+          is_host: false,
+          is_guest: true,
+          participants: normalizedParticipants,
+          created_at: meeting.created_at,
+        }
+      : {
+          ...meeting,
+          host_user_id: Number(meeting.host_id),
+          meeting_type: meeting.mode,
+          allow_guests: allowGuests,
+          is_host: Number(meeting.host_id) === Number(userId),
+          participants: normalizedParticipants,
+        };
 
     return res.status(200).json({
       success: true,
@@ -413,6 +484,225 @@ const getMeetingByCode = async (req, res) => {
   } catch (error) {
     console.error("Get meeting by code error:", error.message);
     return res.status(500).json({ success: false, message: "Server error while fetching meeting" });
+  }
+};
+
+const getPublicMeetingByCode = async (req, res) => {
+  try {
+    const { meetingCode } = req.params;
+    if (!meetingCode) {
+      return res.status(400).json({ success: false, message: "Meeting code is required" });
+    }
+
+    const [meetings] = await db.promise().query(
+      `SELECT
+        m.meeting_id,
+        m.meeting_code,
+        m.title,
+        m.mode,
+        m.status,
+        m.allow_guests,
+        m.created_at,
+        u.name AS host_name
+      FROM meetings m
+      INNER JOIN users u ON m.host_id = u.user_id
+      WHERE m.meeting_code = ?`,
+      [meetingCode]
+    );
+
+    if (meetings.length === 0) {
+      return res.status(404).json({ success: false, message: "Meeting not found" });
+    }
+
+    const meeting = meetings[0];
+    if (meeting.status === "ended") {
+      return res.status(410).json({
+        success: false,
+        message: "This meeting has already ended",
+      });
+    }
+
+    const activeRoom = activeMeetingRooms ? activeMeetingRooms.get(meetingCode) : null;
+    const allowGuests =
+      activeRoom && typeof activeRoom.allowGuests === "boolean"
+        ? activeRoom.allowGuests
+        : (meeting.allow_guests === undefined ? true : Boolean(meeting.allow_guests));
+
+    if (!allowGuests) {
+      return res.status(403).json({
+        success: false,
+        requires_auth: true,
+        message: "This meeting is restricted to workspace members. Sign in to join.",
+      });
+    }
+
+    const liveParticipants = activeRoom ? activeRoom.participants.size : 0;
+
+    return res.status(200).json({
+      success: true,
+      meeting: {
+        meeting_id: meeting.meeting_id,
+        meeting_code: meeting.meeting_code,
+        title: meeting.title,
+        mode: meeting.mode,
+        meeting_type: meeting.mode,
+        status: meeting.status,
+        host_name: meeting.host_name,
+        allow_guests: true,
+        is_host: false,
+        is_guest: true,
+        participant_count: liveParticipants,
+      },
+    });
+  } catch (error) {
+    console.error("Get public meeting error:", error.message);
+    return res.status(500).json({ success: false, message: "Server error while loading meeting" });
+  }
+};
+
+const issueGuestMeetingToken = async (req, res) => {
+  try {
+    const { meetingCode } = req.params;
+    const rawName = req.body?.name || req.body?.display_name || "";
+    const cleanName = typeof rawName === "string" ? rawName.trim().slice(0, 50) : "";
+
+    if (!meetingCode) {
+      return res.status(400).json({ success: false, message: "Meeting code is required" });
+    }
+    if (cleanName.length < 2) {
+      return res.status(400).json({ success: false, message: "Please enter your display name (at least 2 characters)" });
+    }
+
+    const [meetings] = await db.promise().query(
+      `SELECT
+        m.meeting_id,
+        m.meeting_code,
+        m.title,
+        m.mode,
+        m.status,
+        m.allow_guests,
+        u.name AS host_name
+      FROM meetings m
+      INNER JOIN users u ON m.host_id = u.user_id
+      WHERE m.meeting_code = ?`,
+      [meetingCode]
+    );
+
+    if (meetings.length === 0) {
+      return res.status(404).json({ success: false, message: "Meeting not found" });
+    }
+
+    const meeting = meetings[0];
+    if (meeting.status === "ended") {
+      return res.status(410).json({ success: false, message: "This meeting has already ended" });
+    }
+
+    const activeRoom = activeMeetingRooms ? activeMeetingRooms.get(meetingCode) : null;
+    const allowGuests =
+      activeRoom && typeof activeRoom.allowGuests === "boolean"
+        ? activeRoom.allowGuests
+        : (meeting.allow_guests === undefined ? true : Boolean(meeting.allow_guests));
+
+    if (!allowGuests) {
+      return res.status(403).json({
+        success: false,
+        requires_auth: true,
+        message: "Guest access is turned off for this meeting. Please sign in to join.",
+      });
+    }
+
+    const guestId = `guest_${crypto.randomBytes(8).toString("hex")}`;
+    const guestToken = jwt.sign(
+      {
+        is_guest: true,
+        guest_id: guestId,
+        name: cleanName,
+        meeting_code: meeting.meeting_code,
+        meeting_id: meeting.meeting_id,
+      },
+      process.env.JWT_SECRET,
+      { expiresIn: "6h" }
+    );
+
+    return res.status(200).json({
+      success: true,
+      guest_token: guestToken,
+      guest: {
+        guest_id: guestId,
+        name: cleanName,
+        is_guest: true,
+      },
+      meeting: {
+        meeting_id: meeting.meeting_id,
+        meeting_code: meeting.meeting_code,
+        title: meeting.title,
+        mode: meeting.mode,
+        meeting_type: meeting.mode,
+        host_name: meeting.host_name,
+        allow_guests: true,
+        is_host: false,
+        is_guest: true,
+      },
+    });
+  } catch (error) {
+    console.error("Issue guest token error:", error.message);
+    return res.status(500).json({ success: false, message: "Server error while joining as guest" });
+  }
+};
+
+const updateGuestAccess = async (req, res) => {
+  try {
+    const { meetingCode } = req.params;
+    const userId = req.user.user_id;
+    const allowGuests = Boolean(
+      req.body?.allow_guests !== undefined ? req.body.allow_guests : req.body?.allowGuests
+    );
+
+    const [meetings] = await db.promise().query(
+      "SELECT meeting_id, meeting_code, channel_id, host_id, status FROM meetings WHERE meeting_code = ?",
+      [meetingCode]
+    );
+
+    if (meetings.length === 0) {
+      return res.status(404).json({ success: false, message: "Meeting not found" });
+    }
+
+    const meeting = meetings[0];
+    if (meeting.status === "ended") {
+      return res.status(410).json({ success: false, message: "This meeting has already ended" });
+    }
+    if (Number(meeting.host_id) !== Number(userId)) {
+      return res.status(403).json({ success: false, message: "Only the host can change guest access" });
+    }
+
+    await db.promise().query(
+      "UPDATE meetings SET allow_guests = ? WHERE meeting_id = ?",
+      [allowGuests ? 1 : 0, meeting.meeting_id]
+    );
+
+    if (activeMeetingRooms && activeMeetingRooms.has(meetingCode)) {
+      activeMeetingRooms.get(meetingCode).allowGuests = allowGuests;
+    }
+
+    try {
+      const io = req.app.get("io");
+      if (io) {
+        io.to(`meeting_${meetingCode}`).emit("meeting_guest_access_updated", {
+          meeting_code: meetingCode,
+          allow_guests: allowGuests,
+          by_user_id: Number(userId),
+        });
+      }
+    } catch (_) {}
+
+    return res.status(200).json({
+      success: true,
+      allow_guests: allowGuests,
+      message: allowGuests ? "Guests can now join with the link or code" : "New guest joins are now locked",
+    });
+  } catch (error) {
+    console.error("Update guest access error:", error.message);
+    return res.status(500).json({ success: false, message: "Server error while updating guest access" });
   }
 };
 
@@ -674,6 +964,9 @@ module.exports = {
   createMeeting,
   getActiveMeetingByChannel,
   getMeetingByCode,
+  getPublicMeetingByCode,
+  issueGuestMeetingToken,
+  updateGuestAccess,
   endMeeting,
   inviteToMeeting,
   generateMeetingCode,

@@ -43,6 +43,14 @@ export const connectSocket = (userId: number) => {
   return s;
 };
 
+export const ensureGuestSocketConnected = (): Socket => {
+  const s = getSocket();
+  if (!s.connected) {
+    s.connect();
+  }
+  return s;
+};
+
 export const disconnectSocket = () => {
   if (socket) {
     socket.disconnect();
@@ -255,10 +263,11 @@ export const emitWebrtcSignal = (data: WebrtcSignalPayload) => {
 // ── Multi-participant Meetings ──────────────────────────────────────────────
 export interface MeetingJoinPayload {
   meeting_code: string;
-  user_id: number;
+  user_id?: number | null;
   user_name: string;
   user_avatar?: string | null;
   user_email?: string | null;
+  guest_token?: string;
   is_muted?: boolean;
   is_camera_off?: boolean;
 }
@@ -353,6 +362,13 @@ export const emitMeetingToggleScreenShareLock = (data: {
   is_locked: boolean;
 }) => {
   getSocket().emit('meeting_toggle_screen_share_lock', data);
+};
+
+export const emitMeetingToggleGuestAccess = (data: {
+  meeting_code: string;
+  allow_guests: boolean;
+}) => {
+  getSocket().emit('meeting_toggle_guest_access', data);
 };
 
 // ── Deepgram Real-Time Transcription ──────────────────────────────────────────

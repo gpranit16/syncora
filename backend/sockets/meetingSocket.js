@@ -1,3 +1,4 @@
+const jwt = require("jsonwebtoken");
 const db = require("../config/db");
 const { recordMeetingEndHistory } = require("../services/meetingHistoryService");
 const {
@@ -6,10 +7,36 @@ const {
   stopDeepgramSession,
 } = require("../services/deepgramService");
 
-// Map<meetingCode, { meetingId, title, hostUserId, participants: Map<socketId, ParticipantObject> }>
+// Map<meetingCode, { meetingId, title, hostUserId, allowGuests, participants: Map<socketId, ParticipantObject> }>
 const activeMeetingRooms = new Map();
-// Grace timers for brief socket reconnects mid-meeting: key `${meetingCode}:${userId}`
+// Grace timers for brief socket reconnects mid-meeting: key `${meetingCode}:${identityKey}`
 const pendingMeetingDisconnectTimers = new Map();
+
+const getParticipantIdentityKey = (participant) => {
+  if (participant && participant.isGuest && participant.guestId) {
+    return `guest:${participant.guestId}`;
+  }
+  return `user:${Number(participant?.userId)}`;
+};
+
+const updateParticipantDb = (meetingId, participant, setSql, extraParams = []) => {
+  if (!participant) return;
+  if (participant.isGuest && participant.guestId) {
+    db.promise()
+      .query(
+        `UPDATE meeting_participants SET ${setSql} WHERE meeting_id = ? AND guest_id = ?`,
+        [...extraParams, meetingId, participant.guestId]
+      )
+      .catch((err) => console.error("meeting participant guest DB err:", err.message));
+  } else if (participant.userId) {
+    db.promise()
+      .query(
+        `UPDATE meeting_participants SET ${setSql} WHERE meeting_id = ? AND user_id = ?`,
+        [...extraParams, meetingId, participant.userId]
+      )
+      .catch((err) => console.error("meeting participant DB err:", err.message));
+  }
+};
 
 /**
  * Persist a Deepgram final transcript segment to the meeting_transcripts table.
@@ -97,7 +124,7 @@ async function persistDeepgramSegment(payload, rooms, dbConn) {
 }
 
 const meetingSocket = (io, socket, onlineUsers) => {
-  // Join a meeting room
+  // Join a meeting room (supports both authenticated workspace users and scoped guest tokens)
   socket.on("meeting_join", async (data) => {
     try {
       const {
@@ -106,13 +133,36 @@ const meetingSocket = (io, socket, onlineUsers) => {
         user_name,
         user_avatar,
         user_email,
+        guest_token,
         is_muted = false,
         is_camera_off = false,
       } = data || {};
 
-      if (!meeting_code || !user_id) {
-        socket.emit("meeting_error", { message: "Meeting code and user ID required" });
+      if (!meeting_code || (!user_id && !guest_token)) {
+        socket.emit("meeting_error", { message: "Meeting code and user ID or guest token required" });
         return;
+      }
+
+      let isGuest = false;
+      let guestId = null;
+      let resolvedUserId = user_id ? Number(user_id) : null;
+      let resolvedName = user_name || "User";
+
+      if (guest_token) {
+        try {
+          const decoded = jwt.verify(guest_token, process.env.JWT_SECRET);
+          if (!decoded || decoded.is_guest !== true || decoded.meeting_code !== meeting_code || !decoded.guest_id) {
+            socket.emit("meeting_error", { message: "Invalid guest meeting credentials" });
+            return;
+          }
+          isGuest = true;
+          guestId = decoded.guest_id;
+          resolvedUserId = null;
+          resolvedName = decoded.name || user_name || "Guest";
+        } catch (tokenErr) {
+          socket.emit("meeting_error", { message: "Guest meeting link expired. Please rejoin." });
+          return;
+        }
       }
 
       // Check meeting in DB
@@ -132,29 +182,76 @@ const meetingSocket = (io, socket, onlineUsers) => {
         return;
       }
 
+      const existingRoom = activeMeetingRooms.get(meeting_code);
+      const allowGuests =
+        existingRoom && typeof existingRoom.allowGuests === "boolean"
+          ? existingRoom.allowGuests
+          : (meeting.allow_guests === undefined ? true : Boolean(meeting.allow_guests));
+
+      const identityKey = isGuest ? `guest:${guestId}` : `user:${resolvedUserId}`;
+      const graceKey = `${meeting_code}:${identityKey}`;
+
+      if (isGuest && !allowGuests) {
+        const alreadyActiveOrReconnecting =
+          pendingMeetingDisconnectTimers.has(graceKey) ||
+          Boolean(
+            existingRoom &&
+              Array.from(existingRoom.participants.values()).some(
+                (p) => p.isGuest && p.guestId === guestId
+              )
+          );
+        if (!alreadyActiveOrReconnecting) {
+          socket.emit("meeting_error", {
+            message: "Guest access has been turned off by the host. Please sign in to join.",
+          });
+          return;
+        }
+      }
+
       const hostId = meeting.host_id !== undefined ? meeting.host_id : meeting.host_user_id;
-      const isHost = Number(hostId) === Number(user_id);
+      const isHost = !isGuest && Number(hostId) === Number(resolvedUserId);
       const role = isHost ? "host" : "participant";
 
       // DB participant record
       try {
-        const [existing] = await db.promise().query(
-          "SELECT * FROM meeting_participants WHERE meeting_id = ? AND user_id = ?",
-          [meeting.meeting_id, user_id]
-        );
+        if (isGuest) {
+          const [existingGuest] = await db.promise().query(
+            "SELECT * FROM meeting_participants WHERE meeting_id = ? AND guest_id = ?",
+            [meeting.meeting_id, guestId]
+          );
 
-        if (existing.length > 0) {
-          await db.promise().query(
-            "UPDATE meeting_participants SET status = 'connected', left_at = NULL, is_muted = ?, is_camera_off = ? WHERE participant_id = ?",
-            [is_muted ? 1 : 0, is_camera_off ? 1 : 0, existing[0].participant_id]
-          );
+          if (existingGuest.length > 0) {
+            await db.promise().query(
+              "UPDATE meeting_participants SET status = 'connected', left_at = NULL, is_muted = ?, is_camera_off = ? WHERE participant_id = ?",
+              [is_muted ? 1 : 0, is_camera_off ? 1 : 0, existingGuest[0].participant_id]
+            );
+          } else {
+            await db.promise().query(
+              `INSERT INTO meeting_participants
+               (meeting_id, user_id, guest_id, guest_name, role, status, is_muted, is_camera_off, joined_at)
+               VALUES (?, NULL, ?, ?, 'participant', 'connected', ?, ?, NOW())`,
+              [meeting.meeting_id, guestId, resolvedName, is_muted ? 1 : 0, is_camera_off ? 1 : 0]
+            );
+          }
         } else {
-          await db.promise().query(
-            `INSERT INTO meeting_participants 
-             (meeting_id, user_id, role, status, is_muted, is_camera_off, joined_at)
-             VALUES (?, ?, ?, 'connected', ?, ?, NOW())`,
-            [meeting.meeting_id, user_id, role, is_muted ? 1 : 0, is_camera_off ? 1 : 0]
+          const [existing] = await db.promise().query(
+            "SELECT * FROM meeting_participants WHERE meeting_id = ? AND user_id = ?",
+            [meeting.meeting_id, resolvedUserId]
           );
+
+          if (existing.length > 0) {
+            await db.promise().query(
+              "UPDATE meeting_participants SET status = 'connected', left_at = NULL, is_muted = ?, is_camera_off = ? WHERE participant_id = ?",
+              [is_muted ? 1 : 0, is_camera_off ? 1 : 0, existing[0].participant_id]
+            );
+          } else {
+            await db.promise().query(
+              `INSERT INTO meeting_participants 
+               (meeting_id, user_id, role, status, is_muted, is_camera_off, joined_at)
+               VALUES (?, ?, ?, 'connected', ?, ?, NOW())`,
+              [meeting.meeting_id, resolvedUserId, role, is_muted ? 1 : 0, is_camera_off ? 1 : 0]
+            );
+          }
         }
       } catch (dbErr) {
         console.error("Meeting participant DB update error:", dbErr.message);
@@ -172,6 +269,7 @@ const meetingSocket = (io, socket, onlineUsers) => {
           meetingType: meeting.mode || meeting.meeting_type || "video",
           channelId: meeting.channel_id,
           workspaceId: meeting.workspace_id,
+          allowGuests,
           createdAt: meeting.created_at || new Date(),
           participants: new Map(),
           screenPresenter: null,
@@ -182,20 +280,20 @@ const meetingSocket = (io, socket, onlineUsers) => {
 
       const room = activeMeetingRooms.get(meeting_code);
 
-      // Cancel any pending disconnect grace timer if this user reconnected
-      const graceKey = `${meeting_code}:${Number(user_id)}`;
+      // Cancel any pending disconnect grace timer if this participant reconnected
       if (pendingMeetingDisconnectTimers.has(graceKey)) {
         clearTimeout(pendingMeetingDisconnectTimers.get(graceKey));
         pendingMeetingDisconnectTimers.delete(graceKey);
       }
 
-      // Clean up any stale socket entry for the same user_id (e.g. after a brief socket reconnect)
+      // Clean up any stale socket entry for the same identity (e.g. after a brief socket reconnect)
       for (const [oldSocketId, oldParticipant] of room.participants.entries()) {
-        if (Number(oldParticipant.userId) === Number(user_id) && oldSocketId !== socket.id) {
+        if (getParticipantIdentityKey(oldParticipant) === identityKey && oldSocketId !== socket.id) {
           room.participants.delete(oldSocketId);
           socket.to(roomName).emit("meeting_user_left", {
             socket_id: oldSocketId,
-            user_id: Number(user_id),
+            user_id: oldParticipant.userId,
+            guest_id: oldParticipant.guestId || null,
             reason: "reconnected",
           });
         }
@@ -203,10 +301,12 @@ const meetingSocket = (io, socket, onlineUsers) => {
 
       const participantInfo = {
         socketId: socket.id,
-        userId: Number(user_id),
-        userName: user_name || "User",
-        userAvatar: user_avatar || null,
-        userEmail: user_email || null,
+        userId: resolvedUserId,
+        guestId,
+        isGuest,
+        userName: resolvedName,
+        userAvatar: isGuest ? null : (user_avatar || null),
+        userEmail: isGuest ? null : (user_email || null),
         role,
         isMuted: !!is_muted,
         isCameraOff: !!is_camera_off,
@@ -220,6 +320,8 @@ const meetingSocket = (io, socket, onlineUsers) => {
           existingParticipants.push({
             socket_id: p.socketId,
             user_id: p.userId,
+            guest_id: p.guestId || null,
+            is_guest: !!p.isGuest,
             user_name: p.userName,
             user_avatar: p.userAvatar,
             user_email: p.userEmail,
@@ -239,13 +341,15 @@ const meetingSocket = (io, socket, onlineUsers) => {
           meeting_id: meeting.meeting_id,
           meeting_code: meeting.meeting_code,
           title: meeting.title,
-          meeting_type: meeting.meeting_type,
-          host_user_id: meeting.host_user_id,
+          meeting_type: meeting.mode || meeting.meeting_type || "video",
+          host_user_id: Number(hostId),
           channel_id: meeting.channel_id,
           workspace_id: meeting.workspace_id,
+          allow_guests: room.allowGuests,
           role,
         },
         my_socket_id: socket.id,
+        allow_guests: room.allowGuests,
         existing_participants: existingParticipants,
         screen_presenter: room.screenPresenter || null,
         screen_share_locked: !!room.screenShareLocked,
@@ -255,7 +359,9 @@ const meetingSocket = (io, socket, onlineUsers) => {
       // Broadcast new participant to everyone else in the meeting room
       socket.to(roomName).emit("meeting_user_joined", {
         socket_id: socket.id,
-        user_id: Number(user_id),
+        user_id: participantInfo.userId,
+        guest_id: participantInfo.guestId || null,
+        is_guest: participantInfo.isGuest,
         user_name: participantInfo.userName,
         user_avatar: participantInfo.userAvatar,
         user_email: participantInfo.userEmail,
@@ -265,7 +371,7 @@ const meetingSocket = (io, socket, onlineUsers) => {
         joined_at: participantInfo.joinedAt,
       });
 
-      if (meeting.channel_id) {
+      if (meeting.channel_id && !isGuest) {
         io.to(`channel_${meeting.channel_id}`).emit("meeting_channel_started", {
           channel_id: Number(meeting.channel_id),
           meeting_id: meeting.meeting_id,
@@ -278,12 +384,13 @@ const meetingSocket = (io, socket, onlineUsers) => {
           host_id: Number(hostId),
           hostId: Number(hostId),
           host_name: participantInfo.userName,
+          allow_guests: room.allowGuests,
           status: "active",
           created_at: meeting.created_at,
         });
       }
 
-      console.log(`User ${user_id} (${user_name}) joined meeting ${meeting_code} with socket ${socket.id}`);
+      console.log(`${isGuest ? `Guest ${guestId}` : `User ${resolvedUserId}`} (${resolvedName}) joined meeting ${meeting_code} with socket ${socket.id}`);
     } catch (error) {
       console.error("meeting_join error:", error);
       socket.emit("meeting_error", { message: "Internal server error joining meeting" });
@@ -297,10 +404,13 @@ const meetingSocket = (io, socket, onlineUsers) => {
       return;
     }
 
-    const userId = onlineUsers.get(socket.id);
+    const room = meeting_code ? activeMeetingRooms.get(meeting_code) : null;
+    const participant = room ? room.participants.get(socket.id) : null;
+    const userId = participant ? participant.userId : onlineUsers.get(socket.id);
     io.to(target_socket_id).emit("meeting_signal", {
       sender_socket_id: socket.id,
       sender_user_id: userId ? Number(userId) : null,
+      sender_guest_id: participant?.guestId || null,
       signal,
     });
   });
@@ -320,15 +430,16 @@ const meetingSocket = (io, socket, onlineUsers) => {
       io.to(roomName).emit("meeting_user_updated", {
         socket_id: socket.id,
         user_id: p.userId,
+        guest_id: p.guestId || null,
         is_muted: p.isMuted,
         is_camera_off: p.isCameraOff,
       });
 
       // Update DB asynchronously
-      db.promise().query(
-        "UPDATE meeting_participants SET is_muted = ?, is_camera_off = ? WHERE meeting_id = ? AND user_id = ?",
-        [p.isMuted ? 1 : 0, p.isCameraOff ? 1 : 0, room.meetingId, p.userId]
-      ).catch(err => console.error("meeting_toggle_media DB err:", err.message));
+      updateParticipantDb(room.meetingId, p, "is_muted = ?, is_camera_off = ?", [
+        p.isMuted ? 1 : 0,
+        p.isCameraOff ? 1 : 0,
+      ]);
     }
   });
 
@@ -355,14 +466,12 @@ const meetingSocket = (io, socket, onlineUsers) => {
       io.to(roomName).emit("meeting_user_updated", {
         socket_id: target_socket_id,
         user_id: target.userId,
+        guest_id: target.guestId || null,
         is_muted: true,
         is_camera_off: target.isCameraOff,
       });
 
-      db.promise().query(
-        "UPDATE meeting_participants SET is_muted = 1 WHERE meeting_id = ? AND user_id = ?",
-        [room.meetingId, target.userId]
-      ).catch(err => console.error("meeting_mute_participant DB err:", err.message));
+      updateParticipantDb(room.meetingId, target, "is_muted = 1");
     }
   });
 
@@ -389,14 +498,12 @@ const meetingSocket = (io, socket, onlineUsers) => {
       io.to(roomName).emit("meeting_user_updated", {
         socket_id: target_socket_id,
         user_id: target.userId,
+        guest_id: target.guestId || null,
         is_muted: false,
         is_camera_off: target.isCameraOff,
       });
 
-      db.promise().query(
-        "UPDATE meeting_participants SET is_muted = 0 WHERE meeting_id = ? AND user_id = ?",
-        [room.meetingId, target.userId]
-      ).catch(err => console.error("meeting_unmute_participant DB err:", err.message));
+      updateParticipantDb(room.meetingId, target, "is_muted = 0");
     }
   });
 
@@ -431,14 +538,40 @@ const meetingSocket = (io, socket, onlineUsers) => {
       io.to(roomName).emit("meeting_user_left", {
         socket_id: target_socket_id,
         user_id: target.userId,
+        guest_id: target.guestId || null,
         reason: "removed",
       });
 
-      db.promise().query(
-        "UPDATE meeting_participants SET status = 'left', left_at = NOW() WHERE meeting_id = ? AND user_id = ?",
-        [room.meetingId, target.userId]
-      ).catch(err => console.error("meeting_remove_participant DB err:", err.message));
+      updateParticipantDb(room.meetingId, target, "status = 'left', left_at = NOW()");
     }
+  });
+
+  // Host: Toggle guest join access mid-meeting (keeps already-joined guests, blocks new unauthenticated joins when OFF)
+  socket.on("meeting_toggle_guest_access", async (data) => {
+    const { meeting_code, allow_guests } = data || {};
+    if (!meeting_code || typeof allow_guests !== "boolean") return;
+
+    const room = activeMeetingRooms.get(meeting_code);
+    const userId = Number(onlineUsers.get(socket.id));
+    if (!room || room.hostUserId !== userId) {
+      socket.emit("meeting_error", { message: "Only the host can change guest access" });
+      return;
+    }
+
+    room.allowGuests = Boolean(allow_guests);
+
+    db.promise()
+      .query("UPDATE meetings SET allow_guests = ? WHERE meeting_id = ?", [
+        room.allowGuests ? 1 : 0,
+        room.meetingId,
+      ])
+      .catch((err) => console.error("meeting_toggle_guest_access DB err:", err.message));
+
+    io.to(`meeting_${meeting_code}`).emit("meeting_guest_access_updated", {
+      meeting_code,
+      allow_guests: room.allowGuests,
+      by_user_id: userId,
+    });
   });
 
   // Screen Share status broadcast (Google Meet style)
@@ -450,11 +583,12 @@ const meetingSocket = (io, socket, onlineUsers) => {
     if (!room) return;
 
     const participant = room.participants.get(socket.id);
-    const userId = participant?.userId || Number(onlineUsers.get(socket.id));
+    const userId = participant ? participant.userId : Number(onlineUsers.get(socket.id));
     const userName = participant?.userName || "User";
+    const isActorHost = !participant?.isGuest && Number(userId) === room.hostUserId;
 
-    // Permission check: If host disabled screen sharing, block non-host from sharing
-    if (is_sharing && room.screenShareLocked && userId !== room.hostUserId) {
+    // Permission check: If host disabled screen sharing, block non-host (including guests) from sharing
+    if (is_sharing && room.screenShareLocked && !isActorHost) {
       socket.emit("meeting_error", { message: "Screen sharing is disabled by the meeting host" });
       return;
     }
@@ -556,10 +690,10 @@ const meetingSocket = (io, socket, onlineUsers) => {
     if (!room) return;
 
     const participant = room.participants.get(socket.id);
-    const userId = participant?.userId || Number(onlineUsers.get(socket.id));
+    const userId = participant ? participant.userId : Number(onlineUsers.get(socket.id));
     const userName = participant?.userName || "User";
     const userAvatar = participant?.userAvatar || null;
-    const isHost = room.hostUserId === userId;
+    const isHost = !participant?.isGuest && room.hostUserId === userId;
 
     if (!room.messages) room.messages = [];
 
@@ -568,6 +702,8 @@ const meetingSocket = (io, socket, onlineUsers) => {
       meeting_code,
       sender_socket_id: socket.id,
       sender_id: userId,
+      sender_guest_id: participant?.guestId || null,
+      is_guest: !!participant?.isGuest,
       sender_name: userName,
       sender_avatar: userAvatar,
       is_host: isHost,
@@ -855,13 +991,11 @@ const meetingSocket = (io, socket, onlineUsers) => {
       socket.to(roomName).emit("meeting_user_left", {
         socket_id: socket.id,
         user_id: p.userId,
+        guest_id: p.guestId || null,
         reason: "left",
       });
 
-      db.promise().query(
-        "UPDATE meeting_participants SET status = 'left', left_at = NOW() WHERE meeting_id = ? AND user_id = ?",
-        [room.meetingId, p.userId]
-      ).catch(err => console.error("meeting_leave DB err:", err.message));
+      updateParticipantDb(room.meetingId, p, "status = 'left', left_at = NOW()");
 
       if (room.participants.size === 0) {
         saveRoomTranscript(room, meeting_code).catch(err => console.error("saveRoomTranscript leave error:", err.message));
@@ -933,7 +1067,7 @@ const handleMeetingDisconnect = async (io, socket) => {
     if (room.participants.has(socket.id)) {
       const p = room.participants.get(socket.id);
       const disconnectedSocketId = socket.id;
-      const graceKey = `${code}:${Number(p.userId)}`;
+      const graceKey = `${code}:${getParticipantIdentityKey(p)}`;
 
       if (pendingMeetingDisconnectTimers.has(graceKey)) {
         clearTimeout(pendingMeetingDisconnectTimers.get(graceKey));
@@ -958,13 +1092,11 @@ const handleMeetingDisconnect = async (io, socket) => {
         io.to(roomName).emit("meeting_user_left", {
           socket_id: disconnectedSocketId,
           user_id: p.userId,
+          guest_id: p.guestId || null,
           reason: "disconnected",
         });
 
-        db.promise().query(
-          "UPDATE meeting_participants SET status = 'left', left_at = NOW() WHERE meeting_id = ? AND user_id = ?",
-          [latestRoom.meetingId, p.userId]
-        ).catch(err => console.error("meeting disconnect DB err:", err.message));
+        updateParticipantDb(latestRoom.meetingId, p, "status = 'left', left_at = NOW()");
 
         if (latestRoom.participants.size === 0) {
           saveRoomTranscript(latestRoom, code).catch(err => console.error("saveRoomTranscript disconnect error:", err.message));
@@ -995,7 +1127,6 @@ const handleMeetingDisconnect = async (io, socket) => {
         }
       }, 4000);
 
-      if (typeof timer.unref === "function") timer.unref();
       pendingMeetingDisconnectTimers.set(graceKey, timer);
     }
   }

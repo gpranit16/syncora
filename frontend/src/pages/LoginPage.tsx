@@ -1,18 +1,28 @@
 import React, { useState } from 'react';
-import { useNavigate, Link } from 'react-router-dom';
-import { Zap, Eye, EyeOff, AlertCircle, ArrowRight } from 'lucide-react';
+import { useNavigate, Link, useSearchParams } from 'react-router-dom';
+import { Zap, Eye, EyeOff, AlertCircle, ArrowRight, Video } from 'lucide-react';
 import { loginApi } from '../api/auth';
 import { useAuth } from '../context/AuthContext';
 import './Auth.css';
 
+const extractMeetingCode = (rawInput: string): string => {
+  const trimmed = rawInput.trim();
+  if (!trimmed) return '';
+  const urlMatch = trimmed.match(/\/meet\/([a-z0-9-]+)/i);
+  if (urlMatch && urlMatch[1]) return urlMatch[1];
+  return trimmed.replace(/^#/, '').split(/[/?#]/)[0].trim();
+};
+
 const LoginPage: React.FC = () => {
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const { login } = useAuth();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPass, setShowPass] = useState(false);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
+  const [meetingCodeInput, setMeetingCodeInput] = useState('');
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -27,7 +37,11 @@ const LoginPage: React.FC = () => {
       const { data } = await loginApi({ email: cleanEmail, password });
       if (data.success && data.token && data.user) {
         login(data.user, data.token);
-        navigate('/');
+        const redirectParam = searchParams.get('redirect');
+        const safeRedirect = redirectParam && redirectParam.startsWith('/') && !redirectParam.startsWith('//')
+          ? redirectParam
+          : '/';
+        navigate(safeRedirect);
       } else {
         setError(data.message || 'Login failed');
       }
@@ -36,6 +50,13 @@ const LoginPage: React.FC = () => {
     } finally {
       setLoading(false);
     }
+  };
+
+  const handleGuestCodeJoin = (e: React.FormEvent) => {
+    e.preventDefault();
+    const code = extractMeetingCode(meetingCodeInput);
+    if (!code) return;
+    navigate(`/meet/${code}`);
   };
 
   return (
@@ -123,6 +144,30 @@ const LoginPage: React.FC = () => {
             Don't have an account?
             <Link to="/register">Create an account</Link>
           </p>
+
+          <div className="auth-guest-join-divider">
+            <span>or join a meeting without an account</span>
+          </div>
+
+          <form className="auth-guest-join-form" onSubmit={handleGuestCodeJoin}>
+            <div className="auth-guest-input-wrap">
+              <Video size={15} className="auth-guest-icon" />
+              <input
+                type="text"
+                placeholder="Enter meeting code (e.g. abc-def-ghi) or link"
+                value={meetingCodeInput}
+                onChange={(e) => setMeetingCodeInput(e.target.value)}
+                aria-label="Meeting code or invite link"
+              />
+            </div>
+            <button
+              type="submit"
+              className="auth-guest-join-btn"
+              disabled={!extractMeetingCode(meetingCodeInput)}
+            >
+              Join
+            </button>
+          </form>
         </div>
       </div>
     </div>

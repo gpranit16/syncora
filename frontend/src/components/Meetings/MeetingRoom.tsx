@@ -436,6 +436,8 @@ export const MeetingRoom: React.FC = () => {
   const {
     meeting,
     meetingStatus,
+    guestSession,
+    allowGuests,
     localStream,
     remoteStreams,
     participants,
@@ -453,6 +455,7 @@ export const MeetingRoom: React.FC = () => {
     startScreenShare,
     stopScreenShare,
     toggleScreenShareLock,
+    toggleGuestAccess,
     hostStopParticipantScreenShare,
     sendMeetingChatMessage,
     leaveMeeting,
@@ -490,6 +493,7 @@ export const MeetingRoom: React.FC = () => {
   const [inviteSuccessMsg, setInviteSuccessMsg] = useState<string | null>(null);
 
   const isVideoMeeting = meeting ? (meeting.mode || meeting.meeting_type) === 'video' : true;
+  const localUserName = user?.name || guestSession?.name || 'Guest';
 
   // Deepgram transcript callback — handles interim/final correctly
   const handleTranscriptUpdate = useCallback((entry: DeepgramTranscriptEntry) => {
@@ -529,7 +533,7 @@ export const MeetingRoom: React.FC = () => {
     localStream,
     meetingCode: meeting?.meeting_code,
     userId: user?.user_id,
-    userName: user?.name || 'Speaker',
+    userName: localUserName,
     isMuted,
     isInMeeting,
     onTranscriptUpdate: handleTranscriptUpdate,
@@ -541,6 +545,7 @@ export const MeetingRoom: React.FC = () => {
   finalTranscriptEntriesRef.current = finalTranscriptEntries;
 
   const persistTranscriptToDatabase = useCallback(async () => {
+    if (!user) return;
     const entries = finalTranscriptEntriesRef.current;
     const code = meeting?.meeting_code;
     if (!code || entries.length === 0) return;
@@ -566,7 +571,7 @@ export const MeetingRoom: React.FC = () => {
     } catch (err: any) {
       console.warn('[MeetingRoom] Note on saving transcript buffer:', err?.message || err);
     }
-  }, [meeting?.meeting_code]);
+  }, [meeting?.meeting_code, user]);
 
   // Periodic incremental transcript persistence to TiDB
   useEffect(() => {
@@ -686,9 +691,9 @@ export const MeetingRoom: React.FC = () => {
     setTimeout(() => setCopiedLink(false), 2000);
   };
 
-  // Load workspace members for invite modal
+  // Load workspace members for invite modal (authenticated workspace users only)
   useEffect(() => {
-    if (showInviteModal && meeting?.workspace_id) {
+    if (showInviteModal && meeting?.workspace_id && user) {
       client
         .get(`/workspaces/${meeting.workspace_id}/members`)
         .then((res) => {
@@ -697,7 +702,7 @@ export const MeetingRoom: React.FC = () => {
         })
         .catch((err) => console.error('Failed to load workspace members:', err));
     }
-  }, [showInviteModal, meeting?.workspace_id]);
+  }, [showInviteModal, meeting?.workspace_id, user]);
 
   const handleSendInvites = async () => {
     if (!meeting || selectedInviteIds.length === 0) return;
@@ -805,7 +810,7 @@ export const MeetingRoom: React.FC = () => {
             <div className="presentation-filmstrip">
               <LocalTile
                 stream={localStream}
-                userName={user?.name || 'You'}
+                userName={localUserName}
                 userAvatar={(user as any)?.avatar || null}
                 isHost={isHost}
                 isMuted={isMuted}
@@ -836,7 +841,7 @@ export const MeetingRoom: React.FC = () => {
             {/* Local User Tile */}
             <LocalTile
               stream={localStream}
-              userName={user?.name || 'You'}
+              userName={localUserName}
               userAvatar={(user as any)?.avatar || null}
               isHost={isHost}
               isMuted={isMuted}
@@ -888,7 +893,10 @@ export const MeetingRoom: React.FC = () => {
                 </div>
               ) : (
                 meetingMessages.map((msg) => {
-                  const isMine = user && msg.sender_id === user.user_id;
+                  const isMine = Boolean(
+                    (user && msg.sender_id === user.user_id) ||
+                    (!user && guestSession && msg.sender_guest_id === guestSession.guest_id)
+                  );
 
                   return (
                     <div key={msg.message_id} className={`chat-message-item ${isMine ? 'mine' : ''}`}>
@@ -897,6 +905,7 @@ export const MeetingRoom: React.FC = () => {
                           <span className="chat-sender-name">{msg.sender_name}</span>
                           {isMine && <span className="chat-tag-badge you">You</span>}
                           {msg.is_host && <span className="chat-tag-badge host">Host</span>}
+                          {msg.is_guest && !isMine && <span className="chat-tag-badge guest">Guest</span>}
                         </div>
                         <span className="chat-msg-time">{formatMessageTime(msg.created_at)}</span>
                       </div>
@@ -945,22 +954,43 @@ export const MeetingRoom: React.FC = () => {
 
             {/* Host Meeting Controls */}
             {isHost && (
-              <div className="roster-host-controls-banner">
-                <div className="host-control-label-group">
-                  <span className="host-control-heading">Participant Screen Sharing</span>
-                  <span className="host-control-subtext">
-                    {isScreenShareLocked ? 'Only host can present' : 'Everyone can share screen'}
-                  </span>
+              <>
+                <div className="roster-host-controls-banner">
+                  <div className="host-control-label-group">
+                    <span className="host-control-heading">Participant Screen Sharing</span>
+                    <span className="host-control-subtext">
+                      {isScreenShareLocked ? 'Only host can present' : 'Everyone can share screen'}
+                    </span>
+                  </div>
+                  <label className="syncora-toggle-switch" title="Toggle screen sharing permission for participants">
+                    <input
+                      type="checkbox"
+                      checked={!isScreenShareLocked}
+                      onChange={(e) => toggleScreenShareLock(!e.target.checked)}
+                    />
+                    <span className="syncora-toggle-slider" />
+                  </label>
                 </div>
-                <label className="syncora-toggle-switch" title="Toggle screen sharing permission for participants">
-                  <input
-                    type="checkbox"
-                    checked={!isScreenShareLocked}
-                    onChange={(e) => toggleScreenShareLock(!e.target.checked)}
-                  />
-                  <span className="syncora-toggle-slider" />
-                </label>
-              </div>
+
+                <div className="roster-host-controls-banner">
+                  <div className="host-control-label-group">
+                    <span className="host-control-heading">Allow Guests (No Account)</span>
+                    <span className="host-control-subtext">
+                      {allowGuests
+                        ? 'Anyone with link/code can join'
+                        : 'Locked to members (current guests stay)'}
+                    </span>
+                  </div>
+                  <label className="syncora-toggle-switch" title="Toggle guest joining without an account">
+                    <input
+                      type="checkbox"
+                      checked={allowGuests}
+                      onChange={(e) => toggleGuestAccess(e.target.checked)}
+                    />
+                    <span className="syncora-toggle-slider" />
+                  </label>
+                </div>
+              </>
             )}
 
             <div className="roster-list">
@@ -968,14 +998,15 @@ export const MeetingRoom: React.FC = () => {
               <div className="roster-item local-roster-item">
                 <div className="roster-avatar">
                   {(user as any)?.avatar ? (
-                    <img src={(user as any).avatar} alt={user?.name || 'You'} />
+                    <img src={(user as any).avatar} alt={localUserName} />
                   ) : (
-                    <span>{user?.name ? user.name[0].toUpperCase() : 'Y'}</span>
+                    <span>{localUserName[0].toUpperCase()}</span>
                   )}
                 </div>
                 <div className="roster-user-details">
-                  <span className="roster-name">{user?.name || 'You'} (You)</span>
+                  <span className="roster-name">{localUserName} (You)</span>
                   {isHost && <span className="roster-role-tag host">Host</span>}
+                  {!user && <span className="roster-role-tag guest">Guest</span>}
                   {isScreenSharing && <span className="roster-role-tag presenting">Sharing</span>}
                 </div>
                 <div className="roster-status-icons">
@@ -1000,6 +1031,7 @@ export const MeetingRoom: React.FC = () => {
                     <div className="roster-user-details">
                       <span className="roster-name">{peer.userName}</span>
                       {peer.role === 'host' && <span className="roster-role-tag host">Host</span>}
+                      {peer.isGuest && <span className="roster-role-tag guest">Guest</span>}
                       {isPeerPresenting && <span className="roster-role-tag presenting">Sharing</span>}
                     </div>
                     <div className="roster-status-icons">
@@ -1050,11 +1082,13 @@ export const MeetingRoom: React.FC = () => {
               })}
             </div>
 
-            <div className="roster-footer">
-              <button className="roster-invite-btn" onClick={() => setShowInviteModal(true)}>
-                <UserPlus size={15} /> Invite People
-              </button>
-            </div>
+            {user && (
+              <div className="roster-footer">
+                <button className="roster-invite-btn" onClick={() => setShowInviteModal(true)}>
+                  <UserPlus size={15} /> Invite People
+                </button>
+              </div>
+            )}
           </aside>
         )}
 
@@ -1104,7 +1138,7 @@ export const MeetingRoom: React.FC = () => {
                       <div className="chat-msg-header">
                         <div className="chat-msg-sender-info">
                           <span className="chat-sender-name">{entry.speakerName}</span>
-                          {entry.speakerId === user?.user_id && (
+                          {Boolean(user && entry.speakerId === user.user_id) && (
                             <span className="chat-tag-badge you">You</span>
                           )}
                         </div>
@@ -1122,7 +1156,7 @@ export const MeetingRoom: React.FC = () => {
                       <div className="chat-msg-header">
                         <div className="chat-msg-sender-info">
                           <span className="chat-sender-name">{entry.speakerName}</span>
-                          {entry.speakerId === user?.user_id && (
+                          {Boolean(user && entry.speakerId === user.user_id) && (
                             <span className="chat-tag-badge you">You</span>
                           )}
                         </div>
@@ -1258,17 +1292,19 @@ export const MeetingRoom: React.FC = () => {
             <span className="dock-btn-label">Transcript</span>
           </button>
 
-          {/* Invite Button */}
-          <button
-            type="button"
-            className="dock-btn invite-btn-dock"
-            onClick={() => setShowInviteModal(true)}
-            title="Invite participants"
-            aria-label="Invite participants"
-          >
-            <UserPlus size={19} />
-            <span className="dock-btn-label">Invite</span>
-          </button>
+          {/* Invite Button (workspace members only; guests can copy link from header) */}
+          {user && (
+            <button
+              type="button"
+              className="dock-btn invite-btn-dock"
+              onClick={() => setShowInviteModal(true)}
+              title="Invite participants"
+              aria-label="Invite participants"
+            >
+              <UserPlus size={19} />
+              <span className="dock-btn-label">Invite</span>
+            </button>
+          )}
 
           {/* Leave Meeting (Cut Call) */}
           <button

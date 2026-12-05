@@ -211,3 +211,81 @@
   text-decoration: underline;
   color: #c4b5fd;
 }
+
+/* Guest Meeting Code Join */
+.auth-guest-join-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 18px 0 12px;
+  color: #71717a;
+  font-size: 0.75rem;
+}
+
+.auth-guest-join-divider::before,
+.auth-guest-join-divider::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: #27272a;
+}
+
+.auth-guest-join-form {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.auth-guest-input-wrap {
+  position: relative;
+  flex: 1;
+  display: flex;
+  align-items: center;
+}
+
+.auth-guest-icon {
+  position: absolute;
+  left: 11px;
+  color: #a1a1aa;
+  pointer-events: none;
+}
+
+.auth-guest-input-wrap input {
+  width: 100%;
+  height: 38px;
+  background: #121216;
+  border: 1px solid #27272a;
+  border-radius: 8px;
+  padding: 0 10px 0 32px;
+  color: #ffffff;
+  font-size: 0.8125rem;
+  font-family: inherit;
+}
+
+.auth-guest-input-wrap input:focus {
+  border-color: #10b981;
+  outline: none;
+}
+
+.auth-guest-join-btn {
+  height: 38px;
+  padding: 0 14px;
+  border-radius: 8px;
+  border: 1px solid rgba(16, 185, 129, 0.35);
+  background: rgba(16, 185, 129, 0.16);
+  color: #34d399;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 150ms ease;
+}
+
+.auth-guest-join-btn:hover:not(:disabled) {
+  background: rgba(16, 185, 129, 0.26);
+}
+
+.auth-guest-join-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}

@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { useAuth } from './AuthContext';
 import {
   getSocket,
+  ensureGuestSocketConnected,
   emitMeetingJoin,
   emitMeetingSignal,
   emitMeetingToggleMedia,
@@ -15,15 +16,24 @@ import {
   emitMeetingStopScreenShare,
   emitMeetingSendMessage,
   emitMeetingToggleScreenShareLock,
+  emitMeetingToggleGuestAccess,
 } from '../socket/socketManager';
-import { Meeting, getMeetingByCode } from '../api/meetings';
+import {
+  Meeting,
+  GuestMeetingSession,
+  getMeetingByCode,
+  getPublicMeetingByCode,
+  requestGuestMeetingToken,
+} from '../api/meetings';
 import { getCachedRtcConfig, getRtcConfig, preloadRtcConfig } from '../utils/rtcConfig';
 
 // ICE configuration is dynamically hydrated from /api/meetings/ice-servers via rtcConfig.ts
 
 export interface MeetingParticipantPeer {
   socketId: string;
-  userId: number;
+  userId: number | null;
+  guestId?: string | null;
+  isGuest?: boolean;
   userName: string;
   userAvatar?: string | null;
   userEmail?: string | null;
@@ -37,7 +47,9 @@ export interface InMeetingChatMessage {
   message_id: string;
   meeting_code: string;
   sender_socket_id: string;
-  sender_id: number;
+  sender_id: number | null;
+  sender_guest_id?: string | null;
+  is_guest?: boolean;
   sender_name: string;
   sender_avatar?: string | null;
   is_host: boolean;
@@ -47,7 +59,7 @@ export interface InMeetingChatMessage {
 
 export interface ScreenPresenter {
   socketId: string;
-  userId: number;
+  userId: number | null;
   userName: string;
 }
 
@@ -57,6 +69,9 @@ interface MeetingContextType {
   meeting: Meeting | null;
   meetingStatus: MeetingStatus;
   errorMessage: string | null;
+  requiresAuth: boolean;
+  guestSession: GuestMeetingSession | null;
+  allowGuests: boolean;
   localStream: MediaStream | null;
   remoteStreams: Map<string, MediaStream>;
   participants: Map<string, MeetingParticipantPeer>;
@@ -70,7 +85,7 @@ interface MeetingContextType {
   isHost: boolean;
   mySocketId: string | null;
   prepareMeeting: (meetingCode: string) => Promise<boolean>;
-  joinMeeting: (initialMuted?: boolean, initialCameraOff?: boolean) => Promise<void>;
+  joinMeeting: (initialMuted?: boolean, initialCameraOff?: boolean, guestDisplayName?: string) => Promise<void>;
   leaveMeeting: () => void;
   endMeetingForEveryone: () => Promise<void>;
   toggleMute: () => void;
@@ -78,6 +93,7 @@ interface MeetingContextType {
   startScreenShare: () => Promise<void>;
   stopScreenShare: () => void;
   toggleScreenShareLock: (locked: boolean) => void;
+  toggleGuestAccess: (allow: boolean) => void;
   hostStopParticipantScreenShare: (targetSocketId: string) => void;
   sendMeetingChatMessage: (text: string) => void;
   hostMuteParticipant: (socketId: string) => void;
@@ -94,6 +110,9 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [meeting, setMeeting] = useState<Meeting | null>(null);
   const [meetingStatus, setMeetingStatus] = useState<MeetingStatus>('idle');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [requiresAuth, setRequiresAuth] = useState<boolean>(false);
+  const [guestSession, setGuestSession] = useState<GuestMeetingSession | null>(null);
+  const [allowGuests, setAllowGuests] = useState<boolean>(true);
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
   const [remoteStreams, setRemoteStreams] = useState<Map<string, MediaStream>>(new Map());
   const [participants, setParticipants] = useState<Map<string, MeetingParticipantPeer>>(new Map());
@@ -120,12 +139,14 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const savedCameraTrackRef = useRef<MediaStreamTrack | null>(null);
   const meetingRef = useRef<Meeting | null>(null);
   const userRef = useRef(user);
+  const guestSessionRef = useRef<GuestMeetingSession | null>(null);
   const meetingStatusRef = useRef<MeetingStatus>(meetingStatus);
   const isMutedRef = useRef<boolean>(isMuted);
   const isCameraOffRef = useRef<boolean>(isCameraOff);
   const mySocketIdRef = useRef<string | null>(mySocketId);
   meetingRef.current = meeting;
   userRef.current = user;
+  guestSessionRef.current = guestSession;
   meetingStatusRef.current = meetingStatus;
   isMutedRef.current = isMuted;
   isCameraOffRef.current = isCameraOff;
@@ -177,13 +198,20 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setParticipants(new Map());
   }, []);
 
-  // Pre-join: Fetch meeting details and verify access
+  // Pre-join: Fetch meeting details and verify access (supports both authenticated members and guests)
   const prepareMeeting = useCallback(async (meetingCode: string): Promise<boolean> => {
     try {
       setMeetingStatus('prejoin');
       setErrorMessage(null);
-      const data = await getMeetingByCode(meetingCode);
+      setRequiresAuth(false);
+
+      const hasToken = typeof window !== 'undefined' && Boolean(localStorage.getItem('token'));
+      const data = userRef.current && hasToken
+        ? await getMeetingByCode(meetingCode)
+        : await getPublicMeetingByCode(meetingCode);
+
       setMeeting(data);
+      setAllowGuests(data.allow_guests === undefined ? true : Boolean(data.allow_guests));
 
       if (data.status === 'ended') {
         setMeetingStatus('ended');
@@ -193,8 +221,18 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       return true;
     } catch (err: any) {
       console.error('Failed to prepare meeting:', err);
+      const status = err?.response?.status;
+      const errData = err?.response?.data;
+      if (status === 410) {
+        setMeetingStatus('ended');
+        setErrorMessage(errData?.message || 'This meeting has already ended.');
+        return false;
+      }
+      if (status === 403 && errData?.requires_auth) {
+        setRequiresAuth(true);
+      }
       setMeetingStatus('error');
-      setErrorMessage(err?.response?.data?.message || 'Failed to load meeting details');
+      setErrorMessage(errData?.message || 'Failed to load meeting details');
       return false;
     }
   }, []);
@@ -429,13 +467,47 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     return pc;
   }, [syncRemoteTracksFromPeer]);
 
-  // Join the meeting with media setup
-  const joinMeeting = useCallback(async (initialMuted = false, initialCameraOff = false) => {
-    if (!meeting || !user) return;
+  // Join the meeting with media setup (supports authenticated workspace users & guests)
+  const joinMeeting = useCallback(async (initialMuted = false, initialCameraOff = false, guestDisplayName?: string) => {
+    if (!meeting) return;
+
+    const currentUser = userRef.current;
+    const isGuestJoin = !currentUser;
+    const cleanGuestName = (guestDisplayName || guestSessionRef.current?.name || '').trim();
+
+    if (isGuestJoin && cleanGuestName.length < 2) {
+      setErrorMessage('Please enter your display name (at least 2 characters) to join.');
+      return;
+    }
 
     setMeetingStatus('joining');
+    setErrorMessage(null);
     setIsMuted(initialMuted);
     setIsCameraOff(initialCameraOff);
+
+    let activeGuestSession = guestSessionRef.current;
+    if (isGuestJoin) {
+      try {
+        const res = await requestGuestMeetingToken(meeting.meeting_code, cleanGuestName);
+        activeGuestSession = {
+          guest_token: res.guest_token,
+          guest_id: res.guest.guest_id,
+          name: res.guest.name,
+        };
+        guestSessionRef.current = activeGuestSession;
+        setGuestSession(activeGuestSession);
+        ensureGuestSocketConnected();
+      } catch (guestErr: any) {
+        console.error('Guest token acquisition failed:', guestErr);
+        const errData = guestErr?.response?.data;
+        if (guestErr?.response?.status === 403 && errData?.requires_auth) {
+          setRequiresAuth(true);
+        }
+        setMeetingStatus(guestErr?.response?.status === 410 ? 'ended' : 'error');
+        setErrorMessage(errData?.message || 'Unable to join meeting as guest.');
+        return;
+      }
+    }
 
     const isVideoMeeting = (meeting.mode || meeting.meeting_type) === 'video';
 
@@ -480,19 +552,29 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
 
     // Ensure dynamic TURN/STUN ICE servers are warm before mesh signaling starts
-    await getRtcConfig();
+    await getRtcConfig(activeGuestSession?.guest_token);
 
     // Join via Socket
-    emitMeetingJoin({
-      meeting_code: meeting.meeting_code,
-      user_id: user.user_id,
-      user_name: user.name || 'User',
-      user_avatar: (user as any).avatar || null,
-      user_email: user.email || null,
-      is_muted: initialMuted,
-      is_camera_off: initialCameraOff,
-    });
-  }, [meeting, user]);
+    if (isGuestJoin && activeGuestSession) {
+      emitMeetingJoin({
+        meeting_code: meeting.meeting_code,
+        guest_token: activeGuestSession.guest_token,
+        user_name: activeGuestSession.name,
+        is_muted: initialMuted,
+        is_camera_off: initialCameraOff,
+      });
+    } else if (currentUser) {
+      emitMeetingJoin({
+        meeting_code: meeting.meeting_code,
+        user_id: currentUser.user_id,
+        user_name: currentUser.name || 'User',
+        user_avatar: (currentUser as any).avatar || null,
+        user_email: currentUser.email || null,
+        is_muted: initialMuted,
+        is_camera_off: initialCameraOff,
+      });
+    }
+  }, [meeting]);
 
   // Socket event listeners for meeting room
   useEffect(() => {
@@ -501,6 +583,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     const handleMeetingJoinedSuccess = async (data: any) => {
       setMeetingStatus('in_meeting');
       if (data.my_socket_id) setMySocketId(data.my_socket_id);
+      if (typeof data.allow_guests === 'boolean') setAllowGuests(data.allow_guests);
       if (data.screen_presenter) setScreenPresenter(data.screen_presenter);
       if (typeof data.screen_share_locked === 'boolean') setIsScreenShareLocked(data.screen_share_locked);
       if (data.chat_history && Array.isArray(data.chat_history)) setMeetingMessages(data.chat_history);
@@ -511,7 +594,9 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       existingPeers.forEach((p) => {
         newParticipantsMap.set(p.socket_id, {
           socketId: p.socket_id,
-          userId: p.user_id,
+          userId: p.user_id ?? null,
+          guestId: p.guest_id || null,
+          isGuest: Boolean(p.is_guest || !p.user_id),
           userName: p.user_name,
           userAvatar: p.user_avatar,
           userEmail: p.user_email,
@@ -550,7 +635,9 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         const updated = new Map(prev);
         updated.set(data.socket_id, {
           socketId: data.socket_id,
-          userId: data.user_id,
+          userId: data.user_id ?? null,
+          guestId: data.guest_id || null,
+          isGuest: Boolean(data.is_guest || !data.user_id),
           userName: data.user_name,
           userAvatar: data.user_avatar,
           userEmail: data.user_email,
@@ -839,9 +926,17 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }
     };
 
+    const handleMeetingGuestAccessUpdated = (data: any) => {
+      if (typeof data?.allow_guests === 'boolean') {
+        setAllowGuests(data.allow_guests);
+        setMeeting((prev) => (prev ? { ...prev, allow_guests: data.allow_guests } : prev));
+      }
+    };
+
     const handleSocketReconnect = () => {
       const currentUser = userRef.current;
-      if (meetingStatusRef.current === 'in_meeting' && meetingRef.current && currentUser) {
+      const currentGuest = guestSessionRef.current;
+      if (meetingStatusRef.current === 'in_meeting' && meetingRef.current && (currentUser || currentGuest)) {
         console.log('[WebRTC Meeting] Socket reconnected mid-meeting — re-joining meeting room...');
         // Close stale peer connections cleanly; meeting_joined_success will establish fresh mesh offers
         peerConnectionsRef.current.forEach((pc) => {
@@ -854,15 +949,25 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         remoteStreamMapRef.current.clear();
         setRemoteStreams(new Map());
 
-        emitMeetingJoin({
-          meeting_code: meetingRef.current.meeting_code,
-          user_id: currentUser.user_id,
-          user_name: currentUser.name || 'User',
-          user_avatar: (currentUser as any).avatar || null,
-          user_email: currentUser.email || null,
-          is_muted: isMutedRef.current,
-          is_camera_off: isCameraOffRef.current,
-        });
+        if (currentGuest) {
+          emitMeetingJoin({
+            meeting_code: meetingRef.current.meeting_code,
+            guest_token: currentGuest.guest_token,
+            user_name: currentGuest.name,
+            is_muted: isMutedRef.current,
+            is_camera_off: isCameraOffRef.current,
+          });
+        } else if (currentUser) {
+          emitMeetingJoin({
+            meeting_code: meetingRef.current.meeting_code,
+            user_id: currentUser.user_id,
+            user_name: currentUser.name || 'User',
+            user_avatar: (currentUser as any).avatar || null,
+            user_email: currentUser.email || null,
+            is_muted: isMutedRef.current,
+            is_camera_off: isCameraOffRef.current,
+          });
+        }
       }
     };
 
@@ -876,6 +981,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     socket.on('meeting_forced_unmute', handleMeetingForcedUnmute);
     socket.on('meeting_screen_share_status', handleMeetingScreenShareStatus);
     socket.on('meeting_screen_share_lock_updated', handleMeetingScreenShareLockUpdated);
+    socket.on('meeting_guest_access_updated', handleMeetingGuestAccessUpdated);
     socket.on('meeting_force_stop_screen_share', handleMeetingForceStopScreenShare);
     socket.on('meeting_new_message', handleMeetingNewMessage);
     socket.on('meeting_removed', handleMeetingRemoved);
@@ -893,6 +999,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       socket.off('meeting_forced_unmute', handleMeetingForcedUnmute);
       socket.off('meeting_screen_share_status', handleMeetingScreenShareStatus);
       socket.off('meeting_screen_share_lock_updated', handleMeetingScreenShareLockUpdated);
+      socket.off('meeting_guest_access_updated', handleMeetingGuestAccessUpdated);
       socket.off('meeting_force_stop_screen_share', handleMeetingForceStopScreenShare);
       socket.off('meeting_new_message', handleMeetingNewMessage);
       socket.off('meeting_removed', handleMeetingRemoved);
@@ -1160,13 +1267,11 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         is_sharing: true,
       });
 
-      if (user) {
-        setScreenPresenter({
-          socketId: mySocketId || 'local',
-          userId: user.user_id,
-          userName: user.name || 'You',
-        });
-      }
+      setScreenPresenter({
+        socketId: mySocketId || 'local',
+        userId: user ? user.user_id : null,
+        userName: user?.name || guestSessionRef.current?.name || 'You',
+      });
     } catch (err: any) {
       if (err.name !== 'NotAllowedError') {
         console.error('Failed to start screen share:', err);
@@ -1243,8 +1348,12 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       });
     }
 
-    setScreenPresenter((prev) => (prev?.userId === user?.user_id ? null : prev));
-  }, [isCameraOff, user]);
+    setScreenPresenter((prev) =>
+      prev && (prev.socketId === (mySocketId || 'local') || (user && prev.userId === user.user_id))
+        ? null
+        : prev
+    );
+  }, [isCameraOff, mySocketId, user]);
 
   // Host: Toggle screen share lock for all participants
   const toggleScreenShareLock = useCallback((locked: boolean) => {
@@ -1253,6 +1362,18 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       emitMeetingToggleScreenShareLock({
         meeting_code: meetingRef.current.meeting_code,
         is_locked: locked,
+      });
+    }
+  }, [isHost]);
+
+  // Host: Toggle guest join access mid-meeting
+  const toggleGuestAccess = useCallback((allow: boolean) => {
+    if (meetingRef.current && isHost) {
+      setAllowGuests(allow);
+      setMeeting((prev) => (prev ? { ...prev, allow_guests: allow } : prev));
+      emitMeetingToggleGuestAccess({
+        meeting_code: meetingRef.current.meeting_code,
+        allow_guests: allow,
       });
     }
   }, [isHost]);
@@ -1285,7 +1406,13 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     cleanUpMediaAndPeers();
     setMeetingStatus('idle');
     setMeeting(null);
-    navigate('/dashboard');
+    if (userRef.current) {
+      navigate('/dashboard');
+    } else {
+      setGuestSession(null);
+      guestSessionRef.current = null;
+      navigate('/login');
+    }
   }, [cleanUpMediaAndPeers, navigate]);
 
   // End meeting for everyone (Host only)
@@ -1296,7 +1423,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     cleanUpMediaAndPeers();
     setMeetingStatus('idle');
     setMeeting(null);
-    navigate('/dashboard');
+    navigate(userRef.current ? '/dashboard' : '/login');
   }, [isHost, cleanUpMediaAndPeers, navigate]);
 
   // Host: Mute participant
@@ -1351,6 +1478,9 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         meeting,
         meetingStatus,
         errorMessage,
+        requiresAuth,
+        guestSession,
+        allowGuests,
         localStream,
         remoteStreams,
         participants,
@@ -1372,6 +1502,7 @@ export const MeetingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         startScreenShare,
         stopScreenShare,
         toggleScreenShareLock,
+        toggleGuestAccess,
         hostStopParticipantScreenShare,
         sendMeetingChatMessage,
         hostMuteParticipant,

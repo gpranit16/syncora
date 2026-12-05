@@ -1,8 +1,8 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, Link } from 'react-router-dom';
 import { useMeeting } from '../../context/MeetingContext';
 import { useAuth } from '../../context/AuthContext';
-import { Mic, MicOff, Video, VideoOff, ArrowLeft, Users, Shield, Loader2 } from 'lucide-react';
+import { Mic, MicOff, Video, VideoOff, ArrowLeft, Users, Shield, Loader2, Globe, Lock } from 'lucide-react';
 import './PreJoinScreen.css';
 
 interface PreJoinScreenProps {
@@ -12,8 +12,11 @@ interface PreJoinScreenProps {
 export const PreJoinScreen: React.FC<PreJoinScreenProps> = ({ meetingCode }) => {
   const navigate = useNavigate();
   const { user } = useAuth();
-  const { meeting, meetingStatus, errorMessage, prepareMeeting, joinMeeting } = useMeeting();
+  const { meeting, meetingStatus, errorMessage, requiresAuth, allowGuests, prepareMeeting, joinMeeting } = useMeeting();
 
+  const isGuestVisitor = !user;
+  const [guestName, setGuestName] = useState('');
+  const [guestNameError, setGuestNameError] = useState<string | null>(null);
   const [isMuted, setIsMuted] = useState(false);
   const [isCameraOff, setIsCameraOff] = useState(false);
   const [previewStream, setPreviewStream] = useState<MediaStream | null>(null);
@@ -23,10 +26,13 @@ export const PreJoinScreen: React.FC<PreJoinScreenProps> = ({ meetingCode }) => 
   const videoPreviewRef = useRef<HTMLVideoElement | null>(null);
 
   useEffect(() => {
-    prepareMeeting(meetingCode);
-  }, [meetingCode, prepareMeeting]);
+    if (meetingStatus === 'idle' || (meeting?.meeting_code && meeting.meeting_code !== meetingCode)) {
+      prepareMeeting(meetingCode);
+    }
+  }, [meetingCode, meetingStatus, meeting?.meeting_code, prepareMeeting]);
 
   const isVideoMeeting = meeting ? (meeting.mode || meeting.meeting_type) === 'video' : true;
+  const effectiveDisplayName = user?.name || guestName.trim() || 'Guest';
 
   // Initialize preview stream for pre-join setup
   useEffect(() => {
@@ -109,13 +115,25 @@ export const PreJoinScreen: React.FC<PreJoinScreenProps> = ({ meetingCode }) => 
   };
 
   const handleJoin = async () => {
+    if (isGuestVisitor) {
+      const clean = guestName.trim();
+      if (clean.length < 2) {
+        setGuestNameError('Please enter your name (at least 2 characters)');
+        return;
+      }
+      setGuestNameError(null);
+    }
+
     // Stop local preview tracks so joinMeeting can acquire clean stream
     if (previewStream) {
       previewStream.getTracks().forEach((t) => t.stop());
       setPreviewStream(null);
     }
-    await joinMeeting(isMuted, isCameraOff);
+    await joinMeeting(isMuted, isCameraOff, isGuestVisitor ? guestName.trim() : undefined);
   };
+
+  const backTarget = user ? '/dashboard' : '/login';
+  const backLabel = user ? 'Back to Dashboard' : 'Sign In / Join Another';
 
   if (meetingStatus === 'ended') {
     return (
@@ -124,24 +142,33 @@ export const PreJoinScreen: React.FC<PreJoinScreenProps> = ({ meetingCode }) => 
           <div className="prejoin-ended-icon">⚠️</div>
           <h2>Meeting Ended</h2>
           <p>{errorMessage || 'This meeting is no longer active.'}</p>
-          <button className="prejoin-btn-primary" onClick={() => navigate('/dashboard')}>
-            Back to Dashboard
+          <button className="prejoin-btn-primary" onClick={() => navigate(backTarget)}>
+            {backLabel}
           </button>
         </div>
       </div>
     );
   }
 
-  if (meetingStatus === 'error' && !meeting) {
+  if (meetingStatus === 'error' && (!meeting || requiresAuth)) {
     return (
       <div className="prejoin-container">
         <div className="prejoin-card prejoin-ended-card">
-          <div className="prejoin-ended-icon">❌</div>
-          <h2>Unable to Join Meeting</h2>
+          <div className="prejoin-ended-icon">{requiresAuth ? '🔒' : '❌'}</div>
+          <h2>{requiresAuth ? 'Workspace Account Required' : 'Unable to Join Meeting'}</h2>
           <p>{errorMessage || 'Meeting not found or you do not have permission to join.'}</p>
-          <button className="prejoin-btn-primary" onClick={() => navigate('/dashboard')}>
-            Back to Dashboard
-          </button>
+          {requiresAuth ? (
+            <button
+              className="prejoin-btn-primary"
+              onClick={() => navigate(`/login?redirect=${encodeURIComponent(`/meet/${meetingCode}`)}`)}
+            >
+              Sign In to Join
+            </button>
+          ) : (
+            <button className="prejoin-btn-primary" onClick={() => navigate(backTarget)}>
+              {backLabel}
+            </button>
+          )}
         </div>
       </div>
     );
@@ -150,8 +177,8 @@ export const PreJoinScreen: React.FC<PreJoinScreenProps> = ({ meetingCode }) => 
   return (
     <div className="prejoin-container">
       <div className="prejoin-card">
-        <button className="prejoin-back-btn" onClick={() => navigate('/dashboard')}>
-          <ArrowLeft size={16} /> Back to Dashboard
+        <button className="prejoin-back-btn" onClick={() => navigate(backTarget)}>
+          <ArrowLeft size={16} /> {backLabel}
         </button>
 
         <div className="prejoin-layout">
@@ -169,9 +196,9 @@ export const PreJoinScreen: React.FC<PreJoinScreenProps> = ({ meetingCode }) => 
               ) : (
                 <div className="prejoin-avatar-placeholder">
                   <div className="prejoin-avatar-circle">
-                    {user?.name ? user.name[0].toUpperCase() : 'U'}
+                    {effectiveDisplayName[0].toUpperCase()}
                   </div>
-                  <span className="prejoin-avatar-name">{user?.name || 'You'}</span>
+                  <span className="prejoin-avatar-name">{effectiveDisplayName}</span>
                   {isVideoMeeting && <span className="prejoin-camera-state-badge">Camera Off</span>}
                 </div>
               )}
@@ -215,6 +242,17 @@ export const PreJoinScreen: React.FC<PreJoinScreenProps> = ({ meetingCode }) => 
                   <Shield size={12} /> Host
                 </span>
               )}
+              {isGuestVisitor && (
+                <span className="prejoin-guest-badge">
+                  <Globe size={12} /> Joining as Guest
+                </span>
+              )}
+              {!isGuestVisitor && (
+                <span className={`prejoin-access-badge ${allowGuests ? 'open' : 'locked'}`}>
+                  {allowGuests ? <Globe size={11} /> : <Lock size={11} />}
+                  {allowGuests ? 'Guest Access On' : 'Members Only'}
+                </span>
+              )}
             </div>
 
             <h1 className="prejoin-meeting-title">{meeting?.title || 'Syncora Meeting'}</h1>
@@ -247,22 +285,60 @@ export const PreJoinScreen: React.FC<PreJoinScreenProps> = ({ meetingCode }) => 
               )}
             </div>
 
+            {isGuestVisitor && (
+              <div className="prejoin-guest-name-box">
+                <label htmlFor="guest-display-name">Your Name</label>
+                <input
+                  id="guest-display-name"
+                  type="text"
+                  placeholder="Enter your name to join..."
+                  value={guestName}
+                  maxLength={50}
+                  onChange={(e) => {
+                    setGuestName(e.target.value);
+                    if (guestNameError) setGuestNameError(null);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      handleJoin();
+                    }
+                  }}
+                  autoFocus
+                />
+                {guestNameError && <span className="prejoin-guest-error">{guestNameError}</span>}
+              </div>
+            )}
+
+            {errorMessage && meetingStatus === 'error' && meeting && (
+              <div className="prejoin-media-warning">{errorMessage}</div>
+            )}
+
             <div className="prejoin-actions">
               <button
                 type="button"
                 className="prejoin-btn-primary"
                 onClick={handleJoin}
-                disabled={meetingStatus === 'joining'}
+                disabled={meetingStatus === 'joining' || isMediaLoading}
               >
                 {meetingStatus === 'joining' ? (
                   <>
                     <Loader2 size={18} className="spin-icon" /> Joining...
                   </>
+                ) : isGuestVisitor ? (
+                  'Join as Guest'
                 ) : (
                   'Join Now'
                 )}
               </button>
             </div>
+
+            {isGuestVisitor && (
+              <p className="prejoin-signin-hint">
+                Have a Syncora account?{' '}
+                <Link to={`/login?redirect=${encodeURIComponent(`/meet/${meetingCode}`)}`}>Sign in</Link>
+              </p>
+            )}
           </div>
         </div>
       </div>

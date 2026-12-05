@@ -110,6 +110,13 @@ const startServer = async () => {
       console.warn("Notice verifying calendar tables:", migErr.message);
     }
 
+    try {
+      const { ensureMeetingGuestSchema } = require("./scripts/migrate_meetings");
+      await ensureMeetingGuestSchema(db);
+    } catch (migErr) {
+      console.warn("Notice verifying meeting guest schema:", migErr.message);
+    }
+
     server.listen(PORT, () => {
       console.log(`Server is running on port ${PORT}`);
     });

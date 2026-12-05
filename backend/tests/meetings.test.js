@@ -31,7 +31,7 @@ const mockQuery = jest.fn().mockImplementation((sql, params) => {
   }
 
   if (sqlStr.includes("INSERT INTO meetings")) {
-    const [meeting_code, workspace_id, channel_id, host_id, title, mode] = params;
+    const [meeting_code, workspace_id, channel_id, host_id, title, mode, _start, _end, allow_guests] = params;
     const newId = mockMeetings.length + 1;
     const meeting = {
       meeting_id: newId,
@@ -42,6 +42,7 @@ const mockQuery = jest.fn().mockImplementation((sql, params) => {
       title: title || "Syncora Meeting",
       mode: mode || "video",
       meeting_type: mode || "video",
+      allow_guests: allow_guests === undefined ? 1 : Number(allow_guests),
       meeting_code,
       status: "active",
       created_at: new Date(),
@@ -51,7 +52,43 @@ const mockQuery = jest.fn().mockImplementation((sql, params) => {
     return Promise.resolve([{ insertId: newId }, []]);
   }
 
+  if (sqlStr.includes("UPDATE meetings SET allow_guests = ? WHERE meeting_id = ?")) {
+    const [allowGuestsVal, meetingId] = params;
+    const m = mockMeetings.find((item) => item.meeting_id === Number(meetingId));
+    if (m) {
+      m.allow_guests = Number(allowGuestsVal);
+    }
+    return Promise.resolve([{ affectedRows: m ? 1 : 0 }, []]);
+  }
+
+  if (sqlStr.includes("SELECT * FROM meeting_participants WHERE meeting_id = ? AND guest_id = ?")) {
+    const [meetingId, guestId] = params;
+    const found = mockParticipants.filter(
+      (p) => p.meeting_id === Number(meetingId) && p.guest_id === guestId
+    );
+    return Promise.resolve([found, []]);
+  }
+
   if (sqlStr.includes("INSERT INTO meeting_participants")) {
+    if (sqlStr.includes("guest_id")) {
+      const [meeting_id, guest_id, guest_name, is_muted, is_camera_off] = params;
+      const newId = mockParticipants.length + 1;
+      const participant = {
+        participant_id: newId,
+        meeting_id: Number(meeting_id),
+        user_id: null,
+        guest_id,
+        guest_name,
+        role: "participant",
+        status: "connected",
+        is_muted: is_muted ? 1 : 0,
+        is_camera_off: is_camera_off ? 1 : 0,
+        joined_at: new Date(),
+        left_at: null,
+      };
+      mockParticipants.push(participant);
+      return Promise.resolve([{ insertId: newId }, []]);
+    }
     const [meeting_id, user_id, role, is_muted, is_camera_off] = params;
     const newId = mockParticipants.length + 1;
     const participant = {
@@ -67,6 +104,12 @@ const mockQuery = jest.fn().mockImplementation((sql, params) => {
     };
     mockParticipants.push(participant);
     return Promise.resolve([{ insertId: newId }, []]);
+  }
+
+  if (sqlStr.includes("SELECT meeting_id, meeting_code, channel_id, host_id, status FROM meetings WHERE meeting_code = ?")) {
+    const code = params[0];
+    const found = mockMeetings.filter((m) => m.meeting_code === code);
+    return Promise.resolve([found, []]);
   }
 
   if (sqlStr.includes("SELECT * FROM meetings WHERE meeting_code = ?")) {
@@ -478,6 +521,154 @@ describe("Meeting API and Sockets", () => {
 
       clientAlice.disconnect();
       clientBob.disconnect();
+      done();
+    });
+  });
+
+  test("Public Guest Flow: default allow_guests=true, guest token + ICE access, and host lock keeps existing guests while blocking new ones", async () => {
+    const request = require("supertest");
+    const createRes = await request(app)
+      .post("/api/meetings")
+      .set("Authorization", `Bearer ${aliceToken}`)
+      .send({
+        title: "Open Guest Sync",
+        meeting_type: "video",
+        workspace_id: 1,
+      });
+
+    expect(createRes.status).toBe(201);
+    expect(createRes.body.data.allow_guests).toBe(true);
+    const code = createRes.body.data.meeting_code;
+
+    // 1. Public lookup works without login and leaks no workspace_name/host_email
+    const pubRes = await request(app).get(`/api/meetings/public/${code}`);
+    expect(pubRes.status).toBe(200);
+    expect(pubRes.body.meeting.title).toBe("Open Guest Sync");
+    expect(pubRes.body.meeting.allow_guests).toBe(true);
+    expect(pubRes.body.meeting.workspace_name).toBeUndefined();
+    expect(pubRes.body.meeting.host_email).toBeUndefined();
+
+    // 2. Guest requests token with display name and fetches ICE servers
+    const tokenRes = await request(app)
+      .post(`/api/meetings/public/${code}/guest-token`)
+      .send({ name: "Rahul Guest" });
+    expect(tokenRes.status).toBe(200);
+    expect(tokenRes.body.guest_token).toBeTruthy();
+    expect(tokenRes.body.guest.name).toBe("Rahul Guest");
+
+    const iceRes = await request(app)
+      .get("/api/meetings/ice-servers")
+      .set("x-guest-meeting-token", tokenRes.body.guest_token);
+    expect(iceRes.status).toBe(200);
+    expect(Array.isArray(iceRes.body.iceServers)).toBe(true);
+
+    // 3. Non-host cannot toggle guest access
+    const bobLockRes = await request(app)
+      .patch(`/api/meetings/${code}/guest-access`)
+      .set("Authorization", `Bearer ${bobToken}`)
+      .send({ allow_guests: false });
+    expect(bobLockRes.status).toBe(403);
+
+    // 4. Host locks guest access -> new public lookup & guest-token are blocked (403 requires_auth)
+    const hostLockRes = await request(app)
+      .patch(`/api/meetings/${code}/guest-access`)
+      .set("Authorization", `Bearer ${aliceToken}`)
+      .send({ allow_guests: false });
+    expect(hostLockRes.status).toBe(200);
+    expect(hostLockRes.body.allow_guests).toBe(false);
+
+    const blockedPubRes = await request(app).get(`/api/meetings/public/${code}`);
+    expect(blockedPubRes.status).toBe(403);
+    expect(blockedPubRes.body.requires_auth).toBe(true);
+
+    const blockedTokenRes = await request(app)
+      .post(`/api/meetings/public/${code}/guest-token`)
+      .send({ name: "Late Guest" });
+    expect(blockedTokenRes.status).toBe(403);
+    expect(blockedTokenRes.body.requires_auth).toBe(true);
+  });
+
+  test("Socket Guest Join, Mid-Meeting Host Lock Preserves Joined Guest & Blocks New Guest", (done) => {
+    mockMeetings.push({
+      meeting_id: 202,
+      workspace_id: 1,
+      host_id: 1,
+      host_user_id: 1,
+      title: "Guest Socket Test",
+      mode: "video",
+      meeting_type: "video",
+      allow_guests: 1,
+      meeting_code: "gst-111-222",
+      status: "active",
+      created_at: new Date(),
+      ended_at: null,
+    });
+
+    const guest1Token = jwt.sign(
+      { is_guest: true, guest_id: "guest_a1", name: "Guest One", meeting_code: "gst-111-222", meeting_id: 202 },
+      process.env.JWT_SECRET
+    );
+    const guest2Token = jwt.sign(
+      { is_guest: true, guest_id: "guest_b2", name: "Guest Two", meeting_code: "gst-111-222", meeting_id: 202 },
+      process.env.JWT_SECRET
+    );
+
+    const clientHost = Client(`http://localhost:${port}`);
+    const clientGuest1 = Client(`http://localhost:${port}`);
+    const clientGuest2 = Client(`http://localhost:${port}`);
+
+    let guest1Removed = false;
+    clientGuest1.on("meeting_removed", () => {
+      guest1Removed = true;
+    });
+
+    clientHost.on("connect", () => {
+      clientHost.emit("user_online", 1);
+      clientHost.emit("meeting_join", {
+        meeting_code: "gst-111-222",
+        user_id: 1,
+        user_name: "Alice",
+      });
+    });
+
+    clientHost.on("meeting_joined_success", () => {
+      clientGuest1.emit("meeting_join", {
+        meeting_code: "gst-111-222",
+        guest_token: guest1Token,
+        user_name: "Guest One",
+      });
+    });
+
+    clientGuest1.on("meeting_joined_success", (data) => {
+      expect(data.allow_guests).toBe(true);
+      expect(data.meeting.role).toBe("participant");
+      expect(data.existing_participants.length).toBe(1);
+
+      // Host locks guest access mid-meeting
+      clientHost.emit("meeting_toggle_guest_access", {
+        meeting_code: "gst-111-222",
+        allow_guests: false,
+      });
+    });
+
+    clientGuest1.on("meeting_guest_access_updated", (updateData) => {
+      expect(updateData.allow_guests).toBe(false);
+      // Already-joined guest was NOT kicked
+      expect(guest1Removed).toBe(false);
+
+      // New guest trying to join while locked should receive meeting_error
+      clientGuest2.emit("meeting_join", {
+        meeting_code: "gst-111-222",
+        guest_token: guest2Token,
+        user_name: "Guest Two",
+      });
+    });
+
+    clientGuest2.on("meeting_error", (err) => {
+      expect(err.message).toMatch(/Guest access has been turned off/i);
+      clientHost.disconnect();
+      clientGuest1.disconnect();
+      clientGuest2.disconnect();
       done();
     });
   });

@@ -48,11 +48,9 @@ const AppRoutes: React.FC = () => {
         <Route
           path="/meet/:meetingCode"
           element={
-            <ProtectedRoute>
-              <MeetingProvider>
-                <MeetingPage />
-              </MeetingProvider>
-            </ProtectedRoute>
+            <MeetingProvider>
+              <MeetingPage />
+            </MeetingProvider>
           }
         />
         <Route

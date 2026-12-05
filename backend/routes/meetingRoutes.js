@@ -1,10 +1,14 @@
 const express = require("express");
 const router = express.Router();
 const authMiddleware = require("../middleware/authMiddleware");
+const meetingAuthMiddleware = require("../middleware/meetingAuthMiddleware");
 const {
   createMeeting,
   getActiveMeetingByChannel,
   getMeetingByCode,
+  getPublicMeetingByCode,
+  issueGuestMeetingToken,
+  updateGuestAccess,
   endMeeting,
   inviteToMeeting,
   checkDeepgramDiagnostic,
@@ -21,11 +25,14 @@ const {
 router.post("/", authMiddleware, createMeeting);
 router.post("/create", authMiddleware, createMeeting);
 router.get("/channel/:channelId/active", authMiddleware, getActiveMeetingByChannel);
-router.get("/code/:meetingCode", authMiddleware, getMeetingByCode);
+router.get("/public/:meetingCode", getPublicMeetingByCode);
+router.post("/public/:meetingCode/guest-token", issueGuestMeetingToken);
+router.get("/code/:meetingCode", meetingAuthMiddleware, getMeetingByCode);
+router.patch("/:meetingCode/guest-access", authMiddleware, updateGuestAccess);
 router.post("/:meetingId/end", authMiddleware, endMeeting);
 router.post("/code/:meetingCode/end", authMiddleware, endMeeting);
 router.post("/:meetingId/invite", authMiddleware, inviteToMeeting);
-router.get("/ice-servers", authMiddleware, getIceServers);
+router.get("/ice-servers", meetingAuthMiddleware, getIceServers);
 router.get("/diagnostic/deepgram", checkDeepgramDiagnostic);
 
 // Meeting AI routes
