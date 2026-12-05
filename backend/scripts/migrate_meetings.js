@@ -46,9 +46,16 @@ const ensureMeetingGuestSchema = async (db = defaultDb) => {
     if (!hasGuestId) {
       await db.promise().query(`
         ALTER TABLE meeting_participants
-        ADD COLUMN guest_id VARCHAR(64) NULL DEFAULT NULL,
-        ADD INDEX idx_mp_guest (guest_id)
+        ADD COLUMN guest_id VARCHAR(64) NULL DEFAULT NULL
       `);
+      await db.promise().query(`
+        ALTER TABLE meeting_participants
+        ADD INDEX idx_mp_guest (guest_id)
+      `).catch((idxErr) => {
+        if (!String(idxErr.message || "").includes("Duplicate key name")) {
+          throw idxErr;
+        }
+      });
       console.log("Added 'guest_id' column to 'meeting_participants' table.");
     }
 
@@ -68,7 +75,7 @@ const run = async () => {
   console.log("Running Phase 2 Meetings database migrations on TiDB...");
 
   // 1. Create meetings table
-  await db.promise().query(`
+  await defaultDb.promise().query(`
     CREATE TABLE IF NOT EXISTS meetings (
       meeting_id INT AUTO_INCREMENT PRIMARY KEY,
       meeting_code VARCHAR(64) UNIQUE NOT NULL,
@@ -89,7 +96,7 @@ const run = async () => {
   console.log("Checked/created 'meetings' table.");
 
   // 2. Create meeting_participants table
-  await db.promise().query(`
+  await defaultDb.promise().query(`
     CREATE TABLE IF NOT EXISTS meeting_participants (
       participant_id INT AUTO_INCREMENT PRIMARY KEY,
       meeting_id INT NOT NULL,
