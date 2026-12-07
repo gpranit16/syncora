@@ -6,7 +6,7 @@
 
 <p>
   <a href="https://syncora-rho.vercel.app/"><img src="https://img.shields.io/badge/Live_Demo-syncora--rho.vercel.app-10B981?style=flat-square&logo=vercel&logoColor=white" alt="Live Demo" /></a>
-  <a href="#benchmarks--verification"><img src="https://img.shields.io/badge/Tests-114%2F114_Passing_(9_Suites)-22C55E?style=flat-square&logo=jest&logoColor=white" alt="Tests Passing" /></a>
+  <a href="#benchmarks--verification"><img src="https://img.shields.io/badge/Tests-116%2F116_Passing_(9_Suites)-22C55E?style=flat-square&logo=jest&logoColor=white" alt="Tests Passing" /></a>
   <img src="https://img.shields.io/badge/React-19.2-18181B?style=flat-square&logo=react&logoColor=%2361DAFB" alt="React 19" />
   <img src="https://img.shields.io/badge/TypeScript-6.0-18181B?style=flat-square&logo=typescript&logoColor=%233178C6" alt="TypeScript" />
   <img src="https://img.shields.io/badge/Express-5.2_+_Socket.IO_4.8-18181B?style=flat-square&logo=express&logoColor=white" alt="Express & Socket.IO" />
@@ -81,7 +81,7 @@ Engineering teams split context across separate chat apps, video tools, transcri
 - **NAT-Resilient WebRTC Media (`4.40` P2P / `4.29` TURN MOS):** Built `/api/meetings/ice-servers` with 30-minute client caching and preloading across STUN and Metered TURN relays, paired with automatic ICE restarts, `4,000 ms` Socket.IO disconnect grace recovery, and idempotent call-history persistence.
 - **Fault-Tolerant Sub-2s LLM Execution:** Engineered `aiProvider` to race top-3 candidate models concurrently via `Promise.any` (`8 s` timeout) across **Groq**, **Gemini**, **OpenRouter** (`openrouter/free` auto-router fallback), and **NVIDIA NIM** — eliminating single-model `404`/`429` failures while stripping leaked `<think>` reasoning tokens and recovering malformed JSON.
 - **Zero-Exposure Live Speech Proxy:** Raw browser PCM chunks stream over Socket.IO binary events to a per-socket backend Deepgram (`Nova-3`) WebSocket session so `DEEPGRAM_API_KEY` never leaves the server.
-- **Route- & Modal-Level Code Splitting:** Lazy-loaded pages and heavy call/meeting modals in React 19 + Vite 8 (`2,201` modules), keeping the initial production entry bundle at **`116.16 kB` gzip** (`370.91 kB` raw, `0` TypeScript errors).
+- **Route- & Modal-Level Code Splitting:** Lazy-loaded pages and heavy call/meeting modals in React 19 + Vite 8 (`2,201` modules), keeping the initial production entry bundle at **`117.30 kB` gzip** (`374.33 kB` raw, `0` TypeScript errors).
 
 ---
 
@@ -96,8 +96,8 @@ Engineering teams split context across separate chat apps, video tools, transcri
 | **WebRTC (Direct P2P)** | Same-network `host` UDP | Synthetic Chrome stream | **`4.40 / 4.50` MOS · `1.2 ms` RTT · `0.0%` loss · `0` freezes** |
 | **WebRTC (Strict NAT)** | Forced `relay` UDP (Metered TURN) | Synthetic Chrome stream | **`4.29 / 4.50` MOS · `375 ms` setup · `0.0%` loss · `0` freezes** |
 | **AI Model Racing** | Live OpenRouter completion | `Promise.any` top-3 race | **`1.45 s – 2.09 s`** end-to-end |
-| **Test Suite** | `npx jest` (`backend/`) | **9 integration &amp; socket suites** | **`114 / 114` passed (`12.897 s`)** |
-| **Frontend Build** | `npm run build` (`frontend/`) | `tsc` + Vite 8 (`2,201` modules) | **`0` errors (`2.29 s`) · `116.16 kB` gzip entry** |
+| **Test Suite** | `npx jest` (`backend/`) | **9 integration &amp; socket suites** | **`116 / 116` passed (`9.54 s`)** |
+| **Frontend Build** | `npm run build` (`frontend/`) | `tsc` + Vite 8 (`2,201` modules) | **`0` errors (`1.02 s`) · `117.30 kB` gzip entry** |
 
 <details>
 <summary><strong>Benchmark Methodology</strong></summary>
@@ -172,13 +172,53 @@ sequenceDiagram
 
 </details>
 
-<details>
-<summary><strong>Database Schema (18 Tables across TiDB / MySQL)</strong></summary>
+### WebRTC &amp; Mesh Topology Architecture
 
-- **Core & Access:** `users`, `workspaces`, `workspace_members`, `workspace_banned_users`, `activity_logs`, `notifications`
+Syncora separates **control signaling** (Socket.IO) from **encrypted media transport** (`DTLS/SRTP` over WebRTC), supporting both 1:1 DM calls and multi-party channel meetings with account-free guest access:
+
+```mermaid
+flowchart LR
+    subgraph Mesh["Multi-Party Channel Meeting (Full-Mesh WebRTC)"]
+        direction TB
+        Host["Host Browser (user:id)<br/>Camera / Screen Share (replaceTrack)"]
+        Member["Member Browser (user:id)<br/>4s Grace + ICE Restart"]
+        Guest["Guest Browser (guest:id)<br/>6h Scoped Guest JWT"]
+
+        Host <-->|"DTLS / SRTP Media"| Member
+        Member <-->|"DTLS / SRTP Media"| Guest
+        Host <-->|"DTLS / SRTP Media"| Guest
+    end
+
+    subgraph Signaling["Control Plane (Node.js + Socket.IO)"]
+        SIG["Signaling Engine (meetingSocket + chatSocket)<br/>SDP Offer/Answer, Glare Rollback, ICE Candidates<br/>Host Lock (allow_guests) & Idempotent Call Logs"]
+        ICE["Cached /api/meetings/ice-servers<br/>(30m Client / 1h Server Cache)"]
+        STT["Deepgram Nova-3 Proxy<br/>(Key-Safe PCM Stream)"]
+    end
+
+    subgraph Network["NAT Traversal & External Media"]
+        STUN["Public STUN Servers<br/>(Public IP Discovery)"]
+        TURN["Metered Global TURN Relays<br/>(Strict NAT Fallback · 4.29 MOS)"]
+        DG["Deepgram Streaming API"]
+    end
+
+    Host <-->|"WebSockets: SDP / ICE / PCM"| SIG
+    Member <-->|"WebSockets: SDP / ICE / PCM"| SIG
+    Guest <-->|"Scoped Guest Token + SDP / ICE"| SIG
+    Mesh -.->|"P2P IP Discovery"| STUN
+    Mesh <-.->|"Symmetric NAT Relay Fallback"| TURN
+    SIG --> ICE --> TURN
+    SIG --> STT <--> DG
+```
+
+- **Why Full-Mesh (`O(N²)`):** Delivers `1.2 ms` P2P RTT (`4.40 / 4.50` MOS) with zero media-server hosting cost for 2–8 participants; natural upgrade path for 50+ streams is swapping in an SFU (LiveKit / mediasoup).
+- **Mid-Meeting Guest Lock:** Host can toggle **Allow Guests (No Account)** before or during a meeting—turning it off blocks new unauthenticated guests (`403`) while keeping already-connected guests in the room (including `4,000 ms` reconnect grace windows).
+
+### Database ER Diagram (18 Tables across TiDB / MySQL)
+
+- **Core &amp; Access:** `users`, `workspaces`, `workspace_members`, `workspace_banned_users`, `activity_logs`, `notifications`
 - **Messaging:** `channels`, `messages`, `message_reactions`, `direct_messages`, `direct_message_reactions`
 - **Tasks:** `tasks` (supports `source_message_id` chat/AI provenance)
-- **Meetings & AI:** `meetings`, `meeting_participants`, `meeting_transcripts`, `meeting_summaries`
+- **Meetings &amp; AI:** `meetings` (`allow_guests`), `meeting_participants` (`user_id` / `guest_id` / `guest_name`), `meeting_transcripts`, `meeting_summaries`
 - **Calendar Sync:** `user_calendar_integrations`, `calendar_sync_events`
 
 ```mermaid
@@ -200,8 +240,6 @@ erDiagram
     USERS ||--o{ USER_CALENDAR_INTEGRATIONS : "connects"
     USER_CALENDAR_INTEGRATIONS ||--o{ CALENDAR_SYNC_EVENTS : "syncs"
 ```
-
-</details>
 
 <details>
 <summary><strong>REST Endpoints &amp; Socket.IO Events Reference</strong></summary>
@@ -242,7 +280,7 @@ syncora/
 │   ├── scripts/                 # Migration & table initialization scripts
 │   ├── services/                # aiProvider, deepgramService, googleCalendarService, call/meeting history
 │   ├── sockets/                 # chatSocket.js & meetingSocket.js
-│   ├── tests/                   # 9 Jest suites (114 passing tests)
+│   ├── tests/                   # 9 Jest suites (116 passing tests)
 │   └── server.js                # Express + Socket.IO entrypoint
 ├── database/                    # schema.sql + SQL migrations
 └── frontend/
@@ -313,7 +351,7 @@ cd backend && npm run dev
 cd frontend && npm run dev
 
 # Verification
-cd backend && npx jest          # 9 suites, 114 tests
+cd backend && npx jest          # 9 suites, 116 tests
 cd ../frontend && npm run build # tsc + Vite production bundle
 ```
 
