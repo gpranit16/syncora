@@ -1,5 +1,6 @@
 const db = require("../config/db");
 const { syncTaskToCalendar, deleteTaskFromCalendar } = require("../services/googleCalendarService");
+const { notifySlackTaskCreated } = require("../services/slackService");
 
 const allowedStatuses = ["pending", "in_progress", "completed"];
 const allowedPriorities = ["low", "medium", "high"];
@@ -131,6 +132,10 @@ const createTask = async (req, res) => {
         );
       });
     }
+
+    notifySlackTaskCreated(finalTask).catch((slackErr) =>
+      console.warn(`[Slack] Failed to notify task #${finalTask.task_id}:`, slackErr.message)
+    );
 
     return res.status(201).json({
       success: true,

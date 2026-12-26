@@ -5,6 +5,7 @@ const { activeMeetingRooms, saveRoomTranscript } = require("../sockets/meetingSo
 const { prewarmMeetingSummary } = require("./meetingAIController");
 const { recordMeetingEndHistory } = require("../services/meetingHistoryService");
 const { syncMeetingToCalendar } = require("../services/googleCalendarService");
+const { notifySlackMeetingStarted } = require("../services/slackService");
 
 // Generate 3-3-3 pattern meeting code (e.g. abc-def-ghi)
 const generateMeetingCode = () => {
@@ -201,6 +202,10 @@ const createMeeting = async (req, res) => {
     } catch (socketErr) {
       console.error("meeting_channel_started socket broadcast err:", socketErr.message);
     }
+
+    notifySlackMeetingStarted(meetingData, req.user.name || "Host").catch((slackErr) =>
+      console.warn(`[Slack] Failed to notify meeting #${meetingId}:`, slackErr.message)
+    );
 
     return res.status(201).json({
       success: true,
